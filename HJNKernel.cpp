@@ -8,6 +8,48 @@
 #include "jp_comm.hpp"
 #include "jp_history.hpp"
 #include "kernel_process.hpp"
+#include <thread>
+
+// Exit without running destructors: the other threads may still be using their sockets.
+[[noreturn]] void quit(int code) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let ZeroMQ deliver the last messages
+    std::_Exit(code);
+}
+
+// The control channel has its own thread so that interrupts work while a cell is running.
+void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& language_info, const std::string& key) {
+    while (true) {
+        Message req;
+        if (!recv_message(control, req)) continue;
+
+        std::string msg_type = req.header["msg_type"].s;
+        JsonValue content = json_object();
+        content.o["status"] = json_string("ok");
+
+        if (msg_type == "interrupt_request") {
+            kernel.interrupt();
+            reply(control, req, "interrupt_reply", content, key);
+        }
+        else if (msg_type == "shutdown_request") {
+            content.o["restart"] = json_bool(req.content["restart"].b);
+            reply(control, req, "shutdown_reply", content, key);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            kernel.kill_all(); // on POSIX this includes us
+            quit(0);
+        }
+        else if (msg_type == "kernel_info_request") {
+            send_kernel_info_reply(control, req, language_info, key);
+        }
+    }
+}
+
+// Heartbeat: echo every ping.
+void serve_heartbeat(zmq::socket_t& hb) {
+    while (true) {
+        zmq::message_t ping;
+        if (hb.recv(ping)) hb.send(ping, zmq::send_flags::none);
+    }
+}
 
 int main(int argc, char* argv[]) {
     if (argc < 3) {
@@ -48,6 +90,9 @@ int main(int argc, char* argv[]) {
     zmq::socket_t hb(ctx, zmq::socket_type::rep);
     hb.bind(addr("hb_port"));
 
+    std::thread(serve_control, std::ref(control), std::ref(kernel), std::cref(language_info), std::cref(key)).detach();
+    std::thread(serve_heartbeat, std::ref(hb)).detach();
+
     size_t exec_counter = 0;
     bool alive = true;
 
@@ -84,6 +129,5 @@ int main(int argc, char* argv[]) {
     }
 
     // The kernel process died. Exit so that Jupyter restarts us (and with us, the kernel).
-    kernel.stop();
-    return 1;
+    quit(1);
 }
