@@ -36,6 +36,16 @@ On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and br
 
 HJNKernel depends on [libzmq](https://github.com/zeromq/libzmq) and the header-only [cppzmq](https://github.com/zeromq/cppzmq).
 
+With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
+
+```bash
+cc -o nob nob.c    # once; with MSVC: cl nob.c
+./nob              # builds build/HJNKernel
+```
+
+On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`). With MSVC, set the
+libzmq/cppzmq paths at the top of `nob.c`. nob rebuilds itself whenever `nob.c` changes.
+
 Visual Studio: open `HJNKernel.sln` and point the include/library directories of the project at your libzmq and cppzmq.
 
 ## Registering a kernel with Jupyter
@@ -58,7 +68,7 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 
 ```bash
 pip install jupyter_client
-python tests/test_bridge.py path/to/HJNKernel
+python tests/test_bridge.py            # or: python tests/test_bridge.py path/to/HJNKernel
 ```
 
 The test starts HJNKernel with the echo kernel and talks to it the way Jupyter does.
