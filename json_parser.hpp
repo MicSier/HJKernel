@@ -1,12 +1,13 @@
 #ifndef JSON_HPP
 #define JSON_HPP
 
-#include <iostream>
+#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
-#include <map>
-#include <cctype>
-#include <sstream>
 
 struct JsonValue;
 
@@ -14,15 +15,28 @@ using JsonObject = std::map<std::string, JsonValue>;
 using JsonArray = std::vector<JsonValue>;
 
 struct JsonValue {
-    enum Type { Null, Bool, Number, String, Array, Object } type;
-    bool b;
-    double n;
+    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    bool b = false;
+    double n = 0;
     std::string s;
     JsonArray a;
     JsonObject o;
 
     std::string to_string() const;
+
+    // Missing keys read as null, so optional fields can be probed safely.
+    const JsonValue& operator[](const std::string& key) const {
+        static const JsonValue null_value;
+        auto it = o.find(key);
+        return it == o.end() ? null_value : it->second;
+    }
 };
+
+inline JsonValue json_object() { JsonValue v; v.type = JsonValue::Object; return v; }
+inline JsonValue json_array() { JsonValue v; v.type = JsonValue::Array; return v; }
+inline JsonValue json_string(const std::string& s) { JsonValue v; v.type = JsonValue::String; v.s = s; return v; }
+inline JsonValue json_number(double n) { JsonValue v; v.type = JsonValue::Number; v.n = n; return v; }
+inline JsonValue json_bool(bool b) { JsonValue v; v.type = JsonValue::Bool; v.b = b; return v; }
 
 struct Parser {
     const std::string& text;
@@ -31,7 +45,7 @@ struct Parser {
     Parser(const std::string& t) : text(t), pos(0) {}
 
     void skip() {
-        while (pos < text.size() && std::isspace(text[pos])) pos++;
+        while (pos < text.size() && std::isspace((unsigned char)text[pos])) pos++;
     }
 
     bool match(char c) {
@@ -43,27 +57,43 @@ struct Parser {
         return false;
     }
 
+    static void append_utf8(std::string& out, unsigned cp) {
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+        else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+    }
+
+    unsigned parse_hex4() {
+        unsigned cp = (unsigned)std::strtoul(text.substr(pos, 4).c_str(), nullptr, 16);
+        pos += 4;
+        return cp;
+    }
+
     std::string parse_string() {
         std::string out;
-        if (text[pos] != '"') return out;
+        if (pos >= text.size() || text[pos] != '"') return out;
         pos++;
         while (pos < text.size()) {
             char c = text[pos++];
             if (c == '"') break;
-            if (c == '\\') {
-                char next = text[pos++];
-                if (next == '"') out += '"';
-                else if (next == '\\') out += '\\';
-                else if (next == '/') out += '/';
-                else if (next == 'b') out += '\b';
-                else if (next == 'f') out += '\f';
-                else if (next == 'n') out += '\n';
-                else if (next == 'r') out += '\r';
-                else if (next == 't') out += '\t';
+            if (c != '\\') { out += c; continue; }
+            if (pos >= text.size()) break;
+            char next = text[pos++];
+            if (next == 'b') out += '\b';
+            else if (next == 'f') out += '\f';
+            else if (next == 'n') out += '\n';
+            else if (next == 'r') out += '\r';
+            else if (next == 't') out += '\t';
+            else if (next == 'u') {
+                unsigned cp = parse_hex4();
+                if (cp >= 0xD800 && cp < 0xDC00 && text.compare(pos, 2, "\\u") == 0) { // surrogate pair
+                    pos += 2;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (parse_hex4() - 0xDC00);
+                }
+                append_utf8(out, cp);
             }
-            else {
-                out += c;
-            }
+            else out += next; // '"', '\\', '/'
         }
         return out;
     }
@@ -72,115 +102,76 @@ struct Parser {
         skip();
         size_t start = pos;
         if (text[pos] == '-') pos++;
-        while (pos < text.size() && std::isdigit(text[pos])) pos++;
+        while (pos < text.size() && std::isdigit((unsigned char)text[pos])) pos++;
         if (pos < text.size() && text[pos] == '.') {
             pos++;
-            while (pos < text.size() && std::isdigit(text[pos])) pos++;
+            while (pos < text.size() && std::isdigit((unsigned char)text[pos])) pos++;
         }
         if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
             pos++;
             if (text[pos] == '+' || text[pos] == '-') pos++;
-            while (pos < text.size() && std::isdigit(text[pos])) pos++;
+            while (pos < text.size() && std::isdigit((unsigned char)text[pos])) pos++;
         }
         return std::stod(text.substr(start, pos - start));
     }
 
     JsonValue parse_value() {
         skip();
-        if (pos >= text.size()) return JsonValue{ JsonValue::Null };
+        if (pos >= text.size()) return JsonValue();
 
         if (text[pos] == '"') {
-            return JsonValue{ JsonValue::String, false, 0.0, parse_string() };
+            return json_string(parse_string());
         }
-        if (std::isdigit(text[pos]) || text[pos] == '-') {
-            return JsonValue{ JsonValue::Number, false, parse_number() };
+        if (std::isdigit((unsigned char)text[pos]) || text[pos] == '-') {
+            return json_number(parse_number());
         }
         if (text.compare(pos, 4, "true") == 0) {
             pos += 4;
-            return JsonValue{ JsonValue::Bool, true };
+            return json_bool(true);
         }
         if (text.compare(pos, 5, "false") == 0) {
             pos += 5;
-            return JsonValue{ JsonValue::Bool, false };
+            return json_bool(false);
         }
         if (text.compare(pos, 4, "null") == 0) {
             pos += 4;
-            return JsonValue{ JsonValue::Null };
+            return JsonValue();
         }
         if (text[pos] == '[') {
             pos++;
-            JsonArray arr;
-            skip();
-            if (match(']')) return JsonValue{ JsonValue::Array, false, 0.0, "", arr };
-            while (true) {
-                arr.push_back(parse_value());
-                skip();
+            JsonValue arr = json_array();
+            if (match(']')) return arr;
+            while (pos < text.size()) {
+                arr.a.push_back(parse_value());
                 if (match(']')) break;
                 match(',');
             }
-            return JsonValue{ JsonValue::Array, false, 0.0, "", arr };
+            return arr;
         }
         if (text[pos] == '{') {
             pos++;
-            JsonObject obj;
-            skip();
-            if (match('}')) return JsonValue{ JsonValue::Object, false, 0.0, "", {}, obj };
-            while (true) {
+            JsonValue obj = json_object();
+            if (match('}')) return obj;
+            while (pos < text.size()) {
                 skip();
                 std::string key = parse_string();
-                skip();
                 match(':');
-                JsonValue val = parse_value();
-                obj[key] = val;
-                skip();
+                obj.o[key] = parse_value();
                 if (match('}')) break;
                 match(',');
             }
-            return JsonValue{ JsonValue::Object, false, 0.0, "", {}, obj };
+            return obj;
         }
-        return JsonValue{ JsonValue::Null };
+        return JsonValue();
     }
 };
 
-void print_json(const JsonValue& v, int indent = 0) {
-    std::string pad(indent, ' ');
-    switch (v.type) {
-    case JsonValue::Null:
-        std::cout << "null";
-        break;
-    case JsonValue::Bool:
-        std::cout << (v.b ? "true" : "false");
-        break;
-    case JsonValue::Number:
-        std::cout << v.n;
-        break;
-    case JsonValue::String:
-        std::cout << "\"" << v.s << "\"";
-        break;
-    case JsonValue::Array:
-        std::cout << "[\n";
-        for (size_t i = 0; i < v.a.size(); i++) {
-            std::cout << pad << "  ";
-            print_json(v.a[i], indent + 2);
-            if (i + 1 < v.a.size()) std::cout << ",";
-            std::cout << "\n";
-        }
-        std::cout << pad << "]";
-        break;
-    case JsonValue::Object:
-        std::cout << "{\n";
-        for (auto it = v.o.begin(); it != v.o.end(); ++it) {
-            std::cout << pad << "  \"" << it->first << "\": ";
-            print_json(it->second, indent + 2);
-            if (std::next(it) != v.o.end()) std::cout << ",";
-            std::cout << "\n";
-        }
-        std::cout << pad << "}";
-        break;
-    }
+inline JsonValue parse_json(const std::string& text) {
+    Parser p(text);
+    return p.parse_value();
 }
 
-std::string JsonValue::to_string() const {
+inline std::string JsonValue::to_string() const {
     std::ostringstream os;
 
     switch (type) {
@@ -201,6 +192,11 @@ std::string JsonValue::to_string() const {
             else if (c == '\n') os << "\\n";
             else if (c == '\r') os << "\\r";
             else if (c == '\t') os << "\\t";
+            else if ((unsigned char)c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
+                os << buf;
+            }
             else os << c;
         }
         os << '"';
@@ -219,7 +215,7 @@ std::string JsonValue::to_string() const {
         for (const auto& [key, val] : o) {
             if (!first) os << ',';
             first = false;
-            os << '"' << key << "\":" << val.to_string();
+            os << json_string(key).to_string() << ':' << val.to_string();
         }
         os << '}';
         break;

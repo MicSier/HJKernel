@@ -1,21 +1,23 @@
-#ifndef UTILS_HPP
-#define UTILS_HPP
+#ifndef JUPYTER_PROTOCOL_HPP
+#define JUPYTER_PROTOCOL_HPP
 
-#include <windows.h>
-#include <iostream>
+#include <chrono>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <zmq.hpp>
 #include "json_parser.hpp"
 #include "sha256.hpp"
-#include <random>
 
 std::string read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return "";
-    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    return s;
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 std::string make_uuid() {
@@ -34,195 +36,114 @@ std::string make_uuid() {
     return ss.str();
 }
 
- //not cross-platform and not needed now
-std::string make_jupyter_style_id() {
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
-    static int counter = 0;
-
-    // Generate standard UUID part
-    std::ostringstream ss;
-    ss << std::hex << std::setfill('0')
-        << std::setw(8) << dist(gen) << "-"
-        << std::setw(4) << (dist(gen) & 0xFFFF) << "-"
-        << std::setw(4) << ((dist(gen) & 0x0FFF) | 0x4000) << "-"
-        << std::setw(4) << ((dist(gen) & 0x3FFF) | 0x8000) << "-"
-        << std::setw(8) << dist(gen)
-        << std::setw(4) << (dist(gen) & 0xFFFF);
-
-    // Add process ID and counter
-    ss << "_" << GetCurrentProcessId() << "_" << ++counter;
-    return ss.str();
-}
-
-
 std::string iso8601_now() {
     auto now = std::chrono::system_clock::now();
     std::time_t t = std::chrono::system_clock::to_time_t(now);
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()) % 1000000;
 
-    auto duration = now.time_since_epoch();
-    auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(duration) % 1000000;
-
-    struct tm utc_tm;
-    if (gmtime_s(&utc_tm, &t) != 0) {
-        return "";
-    }
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &t);
+#else
+    gmtime_r(&t, &utc);
+#endif
 
     std::ostringstream ss;
-    ss << std::put_time(&utc_tm, "%FT%T");
-    ss << "." << std::setfill('0') << std::setw(6) << microseconds.count() << "Z";
+    ss << std::put_time(&utc, "%FT%T") << "." << std::setfill('0') << std::setw(6) << us.count() << "Z";
     return ss.str();
 }
 
-void send_message(const std::string& msg_type,
+// A request read from a ROUTER socket (shell or control).
+struct Message {
+    std::vector<std::string> identities;
+    JsonValue header, parent_header, metadata, content;
+};
+
+// Wire format: [identities..., "<IDS|MSG>", signature, header, parent_header, metadata, content, buffers...]
+bool recv_message(zmq::socket_t& sock, Message& msg) {
+    std::vector<std::string> parts;
+    do {
+        zmq::message_t part;
+        if (!sock.recv(part)) return false;
+        parts.push_back(part.to_string());
+    } while (sock.get(zmq::sockopt::rcvmore));
+
+    size_t i = 0;
+    msg.identities.clear();
+    while (i < parts.size() && parts[i] != "<IDS|MSG>") msg.identities.push_back(parts[i++]);
+    if (i + 5 >= parts.size()) {
+        std::cerr << "Malformed message: " << parts.size() << " parts" << std::endl;
+        return false;
+    }
+
+    msg.header = parse_json(parts[i + 2]);
+    msg.parent_header = parse_json(parts[i + 3]);
+    msg.metadata = parse_json(parts[i + 4]);
+    msg.content = parse_json(parts[i + 5]);
+    return true;
+}
+
+void send_message(zmq::socket_t& sock,
+    const std::vector<std::string>& identities,
+    const std::string& msg_type,
     const JsonValue& content,
     const JsonValue& parent_header,
-    const std::vector<zmq::message_t>& identities,
-    const std::string& key,
-    zmq::socket_t& socket
-)
+    const std::string& key)
 {
-    JsonValue header;
-    header.type = JsonValue::Object;
-    header.o["msg_id"] = JsonValue{ JsonValue::String, false, 0.0, make_jupyter_style_id() };
-    header.o["username"] = JsonValue{ JsonValue::String, false, 0.0, "user" };
-    header.o["session"] = parent_header.o.at("session");
-    header.o["date"] = JsonValue{ JsonValue::String, false, 0.0, iso8601_now() };
-    header.o["msg_type"] = JsonValue{ JsonValue::String, false, 0.0, msg_type };
-    header.o["version"] = JsonValue{ JsonValue::String, false, 0.0, "5.3" };
+    static const std::string session = make_uuid();
 
-    JsonValue metadata;
-    metadata.type = JsonValue::Object;
+    JsonValue header = json_object();
+    header.o["msg_id"] = json_string(make_uuid());
+    header.o["username"] = json_string("kernel");
+    header.o["session"] = json_string(session);
+    header.o["date"] = json_string(iso8601_now());
+    header.o["msg_type"] = json_string(msg_type);
+    header.o["version"] = json_string("5.3");
 
-    std::string header_json = header.to_string();
-    std::string parent_json = parent_header.to_string();
-    std::string meta_json = metadata.to_string();
-    std::string content_json = content.to_string();
+    std::string frames[4] = { header.to_string(), parent_header.to_string(), "{}", content.to_string() };
+    std::string sig = key.empty() ? "" : hmac_sha256(key, frames[0] + frames[1] + frames[2] + frames[3]);
 
-    std::string sig = hmac_sha256(key,
-        header_json + parent_json + meta_json + content_json);
-
-    // Send frames: [identities, "<IDS|MSG>", sig, header, parent, metadata, content]
-
-    // Send identities
-    for (const auto& id : identities) {
-        zmq::message_t msg(id.size());
-        memcpy(msg.data(), id.data(), id.size());
-        socket.send(std::move(msg), zmq::send_flags::sndmore);
-    }
-
-    const std::string delimiter = "<IDS|MSG>";
-    socket.send(zmq::message_t(delimiter.data(), delimiter.size()), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(sig), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(header_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(parent_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(meta_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(content_json), zmq::send_flags::none);
+    for (const auto& id : identities) sock.send(zmq::buffer(id), zmq::send_flags::sndmore);
+    sock.send(zmq::str_buffer("<IDS|MSG>"), zmq::send_flags::sndmore);
+    sock.send(zmq::buffer(sig), zmq::send_flags::sndmore);
+    for (int i = 0; i < 3; i++) sock.send(zmq::buffer(frames[i]), zmq::send_flags::sndmore);
+    sock.send(zmq::buffer(frames[3]), zmq::send_flags::none);
 }
 
-void send_message(const std::string& msg_type,
-    const JsonValue& content,
-    const std::vector<zmq::message_t>& identities,
-    const std::string& key,
-    zmq::socket_t& socket,
-    const std::string session
-)
-{
-    JsonValue header;
-    header.type = JsonValue::Object;
-    header.o["msg_id"] = JsonValue{ JsonValue::String, false, 0.0, make_jupyter_style_id() };
-    header.o["username"] = JsonValue{ JsonValue::String, false, 0.0, "user" };
-    header.o["session"] = JsonValue{ JsonValue::String, false, 0.0, session };
-    header.o["date"] = JsonValue{ JsonValue::String, false, 0.0, iso8601_now() };
-    header.o["msg_type"] = JsonValue{ JsonValue::String, false, 0.0, msg_type };
-    header.o["version"] = JsonValue{ JsonValue::String, false, 0.0, "5.3" };
-
-    JsonValue metadata;
-    metadata.type = JsonValue::Object;
-
-    JsonValue parent_header;
-    parent_header.type = JsonValue::Object;
-
-    std::string header_json = header.to_string();
-    std::string parent_json = parent_header.to_string();
-    std::string meta_json = metadata.to_string();
-    std::string content_json = content.to_string();
-
-    std::string sig = hmac_sha256(key,
-        header_json + parent_json + meta_json + content_json);
-
-    // Send frames: [identities, "<IDS|MSG>", sig, header, parent, metadata, content]
-
-    // Send identities
-    for (const auto& id : identities) {
-        zmq::message_t msg(id.size());
-        memcpy(msg.data(), id.data(), id.size());
-        socket.send(std::move(msg), zmq::send_flags::sndmore);
-    }
-
-    const std::string delimiter = "<IDS|MSG>";
-    socket.send(zmq::message_t(delimiter.data(), delimiter.size()), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(sig), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(header_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(parent_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(meta_json), zmq::send_flags::sndmore);
-    socket.send(zmq::buffer(content_json), zmq::send_flags::none);
+// Reply to a request on the socket it came from (shell or control).
+void reply(zmq::socket_t& sock, const Message& req, const std::string& msg_type, const JsonValue& content, const std::string& key) {
+    send_message(sock, req.identities, msg_type, content, req.header, key);
 }
 
-void send_status(zmq::socket_t& iopub_sock, const std::string& execution_state, const std::string& session, const std::string& key) {
-
-    JsonValue content;
-    content.type = JsonValue::Object;
-    content.o["execution_state"] = JsonValue{ JsonValue::String, false, 0.0, execution_state };
-
-    JsonValue parent_header;
-    parent_header.type = JsonValue::Object;
-
-    // IOPub uses topic as first frame
-    std::string topic = "status";
-    std::vector<zmq::message_t> identities;
-    zmq::message_t topic_message(topic.begin(),topic.end());
-    identities.push_back(std::move(topic_message));
-
-    send_message("status", content, identities, key, iopub_sock, session);
+// Broadcast on IOPub; the message type doubles as the topic.
+void publish(zmq::socket_t& iopub, const Message& req, const std::string& msg_type, const JsonValue& content, const std::string& key) {
+    send_message(iopub, { msg_type }, msg_type, content, req.header, key);
 }
 
-void send_kernel_info_reply(zmq::socket_t& sock,
-    const std::vector<zmq::message_t>& identities,
-    const std::string& key,
-    const std::string& session,
-    const JsonValue& parent_header)
-{
-    JsonValue content;
-    content.type = JsonValue::Object;
-    content.o["status"] = JsonValue{ JsonValue::String, false, 0.0, "ok" };
-    content.o["protocol_version"] = JsonValue{ JsonValue::String, false, 0.0, "5.3" };
-    content.o["implementation"] = JsonValue{ JsonValue::String, false, 0.0, "haskell-cpp" };
-    content.o["implementation_version"] = JsonValue{ JsonValue::String, false, 0.0, "0.1" };
-    content.o["banner"] = JsonValue{ JsonValue::String, false, 0.0, "Simple kernel for haskell suport in Jupyter" };
+void send_status(zmq::socket_t& iopub, const Message& req, const std::string& execution_state, const std::string& key) {
+    JsonValue content = json_object();
+    content.o["execution_state"] = json_string(execution_state);
+    publish(iopub, req, "status", content, key);
+}
 
-    JsonValue language_info;
-    language_info.type = JsonValue::Object;
-    language_info.o["name"] = JsonValue{ JsonValue::String, false, 0.0, "haskell" };
-    language_info.o["version"] = JsonValue{ JsonValue::String, false, 0.0, "9.8" };
-    language_info.o["mimetype"] = JsonValue{ JsonValue::String, false, 0.0, "text/x-haskell" };
-    language_info.o["file_extension"] = JsonValue{ JsonValue::String, false, 0.0, ".hs" };
+void send_kernel_info_reply(zmq::socket_t& shell, const Message& req, const std::string& key) {
+    JsonValue language_info = json_object();
+    language_info.o["name"] = json_string("haskell");
+    language_info.o["version"] = json_string("9.8");
+    language_info.o["mimetype"] = json_string("text/x-haskell");
+    language_info.o["file_extension"] = json_string(".hs");
+
+    JsonValue content = json_object();
+    content.o["status"] = json_string("ok");
+    content.o["protocol_version"] = json_string("5.3");
+    content.o["implementation"] = json_string("haskell-cpp");
+    content.o["implementation_version"] = json_string("0.1");
+    content.o["banner"] = json_string("Simple kernel for haskell suport in Jupyter");
     content.o["language_info"] = language_info;
+    content.o["help_links"] = json_array();
+    content.o["debugger"] = json_bool(false);
 
-    JsonValue help_links;
-    help_links.type = JsonValue::Array;
-
-    JsonValue help_link;
-    help_link.type = JsonValue::Object;
-    help_link.o["text"] = JsonValue{ JsonValue::String, false, 0.0, "Help" };
-    help_link.o["url"] = JsonValue{ JsonValue::String, false, 0.0, "https://example.com" };
-
-    help_links.a.push_back(help_link);
-    content.o["help_links"] = help_links;
-
-    content.o["debugger"] = JsonValue{ JsonValue::Bool, false, 0.0, "" };
-    send_message("status", content, parent_header, identities, key, sock);
+    reply(shell, req, "kernel_info_reply", content, key);
 }
 
-#endif // UTILS_HPP
+#endif // JUPYTER_PROTOCOL_HPP
