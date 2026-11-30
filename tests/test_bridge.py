@@ -4,9 +4,11 @@
     python tests/test_bridge.py [path/to/HJNKernel]   (default: build/HJNKernel)
 """
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from jupyter_client import BlockingKernelClient
 from jupyter_client.connect import write_connection_file
@@ -19,7 +21,8 @@ CKERNEL = os.path.join(os.path.dirname(BRIDGE), "ckernel" + EXE)
 
 def start(kernel_cmd):
     conn_file, _ = write_connection_file(os.path.join(tempfile.mkdtemp(), "conn.json"), ip="127.0.0.1", key=b"secret")
-    proc = subprocess.Popen([BRIDGE, conn_file, *kernel_cmd])
+    # Like Jupyter: the bridge leads its own process group, which receives interrupts.
+    proc = subprocess.Popen([BRIDGE, conn_file, *kernel_cmd], start_new_session=True)
     kc = BlockingKernelClient(connection_file=conn_file)
     kc.load_connection_file()
     kc.start_channels()
@@ -27,12 +30,14 @@ def start(kernel_cmd):
     return proc, kc
 
 
-def execute(kc, code, metadata=None):
-    """Runs a cell; returns (execute_reply content, IOPub messages between busy and idle)."""
+def execute(kc, code, metadata=None, meanwhile=None):
+    """Runs a cell (and meanwhile(), if given); returns (execute_reply content, IOPub messages between busy and idle)."""
     content = {"code": code, "silent": False, "store_history": True,
                "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}
     msg = kc.session.msg("execute_request", content, metadata=metadata or {})
     kc.shell_channel.send(msg)
+    if meanwhile:
+        meanwhile()
     outputs = []
     while True:
         m = kc.get_iopub_msg(timeout=30)
@@ -106,6 +111,28 @@ def test_c():
 
         reply, out = run('fprintf(stderr, "oops\\n"); return 3;', "exit")
         assert streams(out, "stderr") == "oops\n" and "exit code 3" in reply["evalue"]
+
+        assert kc.hb_channel.is_beating()
+
+        if os.name != "nt":  # on Windows an interrupt restarts the kernel instead
+            def interrupt_message():
+                time.sleep(1)
+                kc.control_channel.send(kc.session.msg("interrupt_request", {}))
+                assert kc.control_channel.get_msg(timeout=10)["msg_type"] == "interrupt_reply"
+
+            def interrupt_signal():  # Jupyter's default interrupt_mode
+                time.sleep(1)
+                os.killpg(proc.pid, signal.SIGINT)
+
+            for interrupt in (interrupt_message, interrupt_signal):
+                reply, out = execute(kc, "while (1) {}", {"cellId": "loop"}, meanwhile=interrupt)
+                assert reply["status"] == "error" and "signal 2" in reply["evalue"]
+                # only the program died: the kernel and its definitions are still there
+                assert streams(run('printf("%d\\n", square(2));', "print")[1]) == "8\n"
+
+        kc.control_channel.send(kc.session.msg("shutdown_request", {"restart": False}))
+        assert kc.control_channel.get_msg(timeout=10)["msg_type"] == "shutdown_reply"
+        proc.wait(timeout=10)
     finally:
         kc.stop_channels()
         proc.kill()

@@ -28,6 +28,11 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 Every `exec` is answered by zero or more `stdout`/`stderr` frames and then exactly one `ok` or `error`.
 The kernel's stderr is not part of the protocol: it is passed through to Jupyter's log.
 If the kernel process exits, HJNKernel exits too and Jupyter restarts both.
+
+Interrupting: on Linux/macOS the process group of HJNKernel (which Jupyter starts as a new session) gets
+`SIGINT`. HJNKernel ignores it and the kernel decides: the C kernel survives and only the running
+program dies; a kernel that does nothing simply exits and is restarted. On Windows the kernel and
+everything it started are terminated, and Jupyter restarts the kernel.
 On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and breaks frame lengths).
 
 [tests/echo_kernel.py](tests/echo_kernel.py) is a complete kernel in about 30 lines.
@@ -75,7 +80,8 @@ directories of the `HJNKernel` project at your libzmq and cppzmq.
 {
   "argv": ["C:\\path\\to\\HJNKernel.exe", "{connection_file}", "python", "C:\\path\\to\\tests\\echo_kernel.py"],
   "display_name": "Echo",
-  "language": "text"
+  "language": "text",
+  "interrupt_mode": "message"
 }
 ```
 

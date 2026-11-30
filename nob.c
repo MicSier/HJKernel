@@ -60,7 +60,8 @@ static bool install_kernelspec(Cmd *cmd)
         "{\n"
         "  \"argv\": [\"%s/" BUILD_DIR "HJNKernel" EXE "\", \"{connection_file}\", \"%s/" BUILD_DIR "ckernel" EXE "\"],\n"
         "  \"display_name\": \"C\",\n"
-        "  \"language\": \"c\"\n"
+        "  \"language\": \"c\",\n"
+        "  \"interrupt_mode\": \"message\"\n"
         "}\n", root.items, root.items);
 
     if (!mkdir_if_not_exists(BUILD_DIR "kernelspec")) return false;
