@@ -4,6 +4,10 @@
 // Runs the user's kernel as a child process and talks to it over its stdin/stdout.
 // Every message, in both directions, is a frame: "<tag> <length>\n" followed by <length> bytes.
 // The kernel's stderr is inherited, so its logs end up next to Jupyter's.
+//
+// Interrupts: on POSIX the whole process group (bridge, kernel, whatever the kernel started) gets
+// SIGINT; the bridge ignores it and the kernel decides what to do. Windows has no SIGINT for
+// processes without a console, so there the kernel's process tree is killed and Jupyter restarts us.
 
 #include <cstdlib>
 #include <string>
@@ -13,13 +17,12 @@
 #else
 #include <csignal>
 #include <cstdio>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 struct KernelProcess {
 #ifdef _WIN32
-    HANDLE in_w = NULL, out_r = NULL;
+    HANDLE in_w = NULL, out_r = NULL, job = NULL;
     PROCESS_INFORMATION pi = {};
 
     // argv is null-terminated; argv[0] is looked up on PATH.
@@ -50,16 +53,18 @@ struct KernelProcess {
         BOOL ok = CreateProcessA(NULL, &cmdline[0], NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
         CloseHandle(in_r);
         CloseHandle(out_w);
+
+        // Everything the kernel starts lives in a job that dies with us.
+        job = CreateJobObjectA(NULL, NULL);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+        AssignProcessToJobObject(job, pi.hProcess);
         return ok;
     }
 
-    void stop() {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        CloseHandle(in_w);
-        CloseHandle(out_r);
-    }
+    void interrupt() { kill_all(); }
+    void kill_all() { TerminateJobObject(job, 1); }
 
     bool write_all(const char* p, size_t n) {
         DWORD done = 0;
@@ -85,6 +90,7 @@ struct KernelProcess {
         pid = fork();
         if (pid < 0) return false;
         if (pid == 0) {
+            signal(SIGINT, SIG_DFL); // undo our SIG_IGN, the kernel decides how to handle interrupts
             dup2(in[0], 0);
             dup2(out[1], 1);
             close(in[0]); close(in[1]); close(out[0]); close(out[1]);
@@ -97,15 +103,13 @@ struct KernelProcess {
         in_w = in[1];
         out_r = out[0];
         signal(SIGPIPE, SIG_IGN); // writing to a dead kernel must not kill us
+        signal(SIGINT, SIG_IGN);  // interrupts are for the kernel
         return true;
     }
 
-    void stop() {
-        close(in_w);
-        close(out_r);
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
-    }
+    // Jupyter starts us as the leader of a new process group, so the group is us and the kernel's tree.
+    void interrupt() { kill(0, SIGINT); }
+    void kill_all() { kill(0, SIGKILL); }
 
     bool write_all(const char* p, size_t n) {
         for (ssize_t done = 0; n > 0; p += done, n -= done)

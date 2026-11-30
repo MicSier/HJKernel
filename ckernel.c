@@ -16,6 +16,7 @@
 #  define NULL_DEVICE "NUL"
 #  define EXE ".exe"
 #else
+#  include <signal.h>
 #  include <unistd.h>
 #  define NULL_DEVICE "/dev/null"
 #  define EXE ""
@@ -205,6 +206,12 @@ static void run_cell(const char *id, const char *code)
     temp_reset();
 }
 
+#ifndef _WIN32
+// An interrupt sends SIGINT to the whole process group: only the running program should die.
+// A handler (unlike SIG_IGN) is reset to the default in the programs we start.
+static void on_interrupt(int sig) { (void)sig; }
+#endif
+
 int main(void)
 {
 #ifdef _WIN32
@@ -213,6 +220,10 @@ int main(void)
     int pid = _getpid();
 #else
     int pid = (int)getpid();
+    struct sigaction sa = {0};
+    sa.sa_handler = on_interrupt;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
 #endif
     nob_set_log_handler(log_failures); // collect errors for the notebook instead of printing every command
 
