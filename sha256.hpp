@@ -1,6 +1,7 @@
 #ifndef SHA256_H
 #define SHA256_H
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -60,7 +61,7 @@ public:
         finalize();
         char buf[65];
         for (int i = 0; i < 8; ++i) {
-            sprintf_s(buf + i * 8, 9, "%08x", state[i]);
+            snprintf(buf + i * 8, 9, "%08x", (unsigned)state[i]);
         }
         buf[64] = 0;
         return std::string(buf);
@@ -173,9 +174,7 @@ std::string hex_to_bin(const std::string& hex) {
     std::string out;
     out.reserve(hex.size() / 2);
     for (size_t i = 0; i < hex.size(); i += 2) {
-        unsigned int byte;
-        sscanf_s(hex.substr(i, 2).c_str(), "%02x", &byte);
-        out.push_back(static_cast<char>(byte));
+        out.push_back(static_cast<char>(std::stoul(hex.substr(i, 2), nullptr, 16)));
     }
     return out;
 }

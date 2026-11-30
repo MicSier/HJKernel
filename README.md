@@ -24,7 +24,7 @@ Kernel executable depends on ZeroMQ. Project only makes sense with GHC and Jupyt
 
 ### Building the Kernel
 
-Project is setup with Visual Studio, but should be relatevly easy to build using mingw on Windows as well. Building on Linux would require removing dependency on windows.h
+Project is setup with Visual Studio, but should be relatevly easy to build using mingw on Windows as well. Only `ghci_bridge.hpp` still depends on windows.h; the protocol code itself is portable.
 
 ### Kernel Installation and Registration
 
