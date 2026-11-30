@@ -112,6 +112,12 @@ def test_c():
         reply, out = run('fprintf(stderr, "oops\\n"); return 3;', "exit")
         assert streams(out, "stderr") == "oops\n" and "exit code 3" in reply["evalue"]
 
+        # "//%cflags:" and "//%ldflags:" lines add compiler and linker flags
+        assert run("//%cflags: -DANSWER=42", "flags")[0]["status"] == "ok"
+        assert streams(run('printf("%d\\n", ANSWER);', "print")[1]) == "42\n"
+        reply, out = run('//%ldflags: -lnosuchlib\nputs("x");', "link")
+        assert reply["status"] == "error" and "nosuchlib" in reply["evalue"]
+
         assert kc.hb_channel.is_beating()
 
         if os.name != "nt":  # on Windows an interrupt restarts the kernel instead

@@ -4,6 +4,9 @@
 // running the same notebook cell again replaces it. A cell that defines main() is a whole program and
 // is just run. Any other cell becomes the body of main(): it is compiled together with all definitions
 // and run in a fresh process, so only definitions persist between cells, not variable values.
+//
+// Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
+// linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
@@ -26,6 +29,7 @@ typedef struct { char *id, *code; } Def;
 typedef struct { Def *items; size_t count, capacity; } Defs;
 
 static Defs defs = {0};
+static String_Builder source = {0};   // the program last written by write_source()
 static char dir[1024];               // scratch directory for the generated source, binary and captured output
 static String_Builder failures = {0}; // what nob reports about failed commands ("exited with exit code 3", ...)
 
@@ -115,22 +119,34 @@ static bool has_main(const char *code)
 // definition (or goes last), or, as a statement cell, drops it and becomes the body of main().
 static bool write_source(const char *path, const char *id, const char *code, bool as_main)
 {
-    String_Builder sb = {0};
+    String_Builder *sb = &source;
+    sb->count = 0;
     bool placed = false;
     for (size_t i = 0; i < defs.count; i++) {
         if (strcmp(defs.items[i].id, id) != 0) {
-            sb_appendf(&sb, "#line 1 \"definitions\"\n%s\n", defs.items[i].code);
+            sb_appendf(sb, "#line 1 \"definitions\"\n%s\n", defs.items[i].code);
         } else if (!as_main) {
-            sb_appendf(&sb, "#line 1 \"cell\"\n%s\n", code);
+            sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
             placed = true;
         }
     }
-    if (as_main) sb_appendf(&sb, "int main(void) {\n#line 1 \"cell\"\n%s\n;return 0;\n}\n", code);
-    else if (!placed) sb_appendf(&sb, "#line 1 \"cell\"\n%s\n", code);
+    if (as_main) sb_appendf(sb, "int main(void) {\n#line 1 \"cell\"\n%s\n;return 0;\n}\n", code);
+    else if (!placed) sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
 
-    bool ok = write_entire_file(path, sb.items, sb.count);
-    sb_free(sb);
-    return ok;
+    return write_entire_file(path, sb->items, sb->count);
+}
+
+// Adds the flags from every "<magic> flag flag ..." line of the source, e.g. "//%ldflags: -lgmp".
+static void append_flags(Cmd *cmd, const char *magic)
+{
+    String_View rest = sb_to_sv(source), prefix = sv_from_cstr(magic);
+    while (rest.count > 0) {
+        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (!sv_starts_with(line, prefix)) continue;
+        line.data += prefix.count;
+        line.count -= prefix.count;
+        while ((line = sv_trim(line)).count > 0) cmd_append(cmd, temp_sv_to_cstr(sv_chop_by_delim(&line, ' ')));
+    }
 }
 
 // Compiles src into exe, or only checks it when exe is NULL. Compiler messages end up in log.
@@ -139,14 +155,17 @@ static bool compile(const char *src, const char *exe, String_Builder *log)
     Cmd cmd = {0};
 #if defined(_MSC_VER) && !defined(__clang__)
     cmd_append(&cmd, "cl.exe", "/nologo", src);
+    append_flags(&cmd, "//%cflags:");
     if (exe) cmd_append(&cmd, temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir));
     else     cmd_append(&cmd, "/Zs");
 #else
     const char *cc = getenv("CC");
     cmd_append(&cmd, cc ? cc : "cc", "-Werror=implicit-int", src);
+    append_flags(&cmd, "//%cflags:");
     if (exe) cmd_append(&cmd, "-o", exe, "-lm");
     else     cmd_append(&cmd, "-fsyntax-only");
 #endif
+    if (exe) append_flags(&cmd, "//%ldflags:");
     const char *out = temp_sprintf("%s/cc.out", dir), *err = temp_sprintf("%s/cc.err", dir);
     failures.count = 0;
     bool ok = cmd_run(&cmd, .stdout_path = out, .stderr_path = err);

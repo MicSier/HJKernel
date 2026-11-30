@@ -49,6 +49,8 @@ set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
 * any other cell becomes the **body of `main()`**, compiled together with all definitions and run.
 
 Every run is a fresh process, so definitions persist between cells but variable values do not.
+Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
+they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).
