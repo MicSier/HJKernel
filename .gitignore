@@ -4,6 +4,12 @@
 *.user
 # build artifacts
 x64/
+build/
+/nob
+/nob.exe
+/nob.old
+/nob.exe.old
+/nob.obj
 # jupyter trash
 /examples/.ipynb_checkpoints/
 # python trash

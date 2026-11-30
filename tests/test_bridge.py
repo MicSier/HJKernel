@@ -1,7 +1,7 @@
 """End-to-end test: runs HJNKernel with echo_kernel.py and talks to it like Jupyter does.
 
     pip install jupyter_client
-    python tests/test_bridge.py [path/to/HJNKernel]
+    python tests/test_bridge.py [path/to/HJNKernel]   (default: build/HJNKernel)
 """
 import os
 import subprocess
@@ -12,7 +12,8 @@ from jupyter_client import BlockingKernelClient
 from jupyter_client.connect import write_connection_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BRIDGE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "x64", "Debug", "HJNKernel.exe")
+EXE = ".exe" if os.name == "nt" else ""
+BRIDGE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "build", "HJNKernel" + EXE)
 
 
 def start(kernel_cmd):
