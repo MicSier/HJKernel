@@ -126,23 +126,16 @@ void send_status(zmq::socket_t& iopub, const Message& req, const std::string& ex
     publish(iopub, req, "status", content, key);
 }
 
-void send_kernel_info_reply(zmq::socket_t& shell, const Message& req, const std::string& key) {
-    JsonValue language_info = json_object();
-    language_info.o["name"] = json_string("haskell");
-    language_info.o["version"] = json_string("9.8");
-    language_info.o["mimetype"] = json_string("text/x-haskell");
-    language_info.o["file_extension"] = json_string(".hs");
-
+void send_kernel_info_reply(zmq::socket_t& shell, const Message& req, const JsonValue& language_info, const std::string& key) {
     JsonValue content = json_object();
     content.o["status"] = json_string("ok");
     content.o["protocol_version"] = json_string("5.3");
-    content.o["implementation"] = json_string("haskell-cpp");
-    content.o["implementation_version"] = json_string("0.1");
-    content.o["banner"] = json_string("Simple kernel for haskell suport in Jupyter");
+    content.o["implementation"] = json_string("HJNKernel");
+    content.o["implementation_version"] = json_string("0.2");
+    content.o["banner"] = json_string("HJNKernel bridge running a " + language_info["name"].s + " kernel");
     content.o["language_info"] = language_info;
     content.o["help_links"] = json_array();
     content.o["debugger"] = json_bool(false);
-
     reply(shell, req, "kernel_info_reply", content, key);
 }
 

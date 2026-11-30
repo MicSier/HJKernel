@@ -7,14 +7,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "HJNKernel", "HJNKernel.vcxp
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{A31C7E87-BA67-4BDA-B4B8-59F8139FAE83}"
 	ProjectSection(SolutionItems) = preProject
-		tests\common.py = tests\common.py
-		tests\run_all_tests.py = tests\run_all_tests.py
-		tests\test_comm_close.py = tests\test_comm_close.py
-		tests\test_comm_msg.py = tests\test_comm_msg.py
-		tests\test_comm_open.py = tests\test_comm_open.py
-		tests\test_execute_request.py = tests\test_execute_request.py
-		tests\test_history_request.py = tests\test_history_request.py
-		tests\test_kernel_info_request.py = tests\test_kernel_info_request.py
+		tests\echo_kernel.py = tests\echo_kernel.py
+		tests\test_bridge.py = tests\test_bridge.py
 	EndProjectSection
 EndProject
 Global
