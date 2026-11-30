@@ -1,13 +1,20 @@
 // Build script (https://github.com/tsoding/nob.h). Bootstrap once, then just run ./nob:
 //
 //     cc -o nob nob.c      (MSVC: cl nob.c)
-//     ./nob
+//     ./nob                builds build/HJNKernel and build/ckernel
+//     ./nob install        ... and registers the C kernel with Jupyter
 //
 // nob rebuilds itself whenever this file changes.
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
 #define BUILD_DIR "build/"
+
+#ifdef _WIN32
+#  define EXE ".exe"
+#else
+#  define EXE ""
+#endif
 
 // MSVC only: where libzmq and cppzmq live (same paths as in HJNKernel.vcxproj).
 #define ZMQ_INCLUDE    "C:/Users/48733/source/repos/libzmq/include"
@@ -28,6 +35,40 @@ static bool build_bridge(Cmd *cmd)
     return cmd_run(cmd);
 }
 
+static bool build_ckernel(Cmd *cmd)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    cmd_append(cmd, "cl.exe", "/nologo", "/W3", "/Fe:" BUILD_DIR "ckernel.exe", "/Fo:" BUILD_DIR, "ckernel.c");
+#else
+    cmd_append(cmd, "cc", "-Wall", "-Wextra", "-o", BUILD_DIR "ckernel", "ckernel.c");
+#endif
+    return cmd_run(cmd);
+}
+
+// Writes build/kernelspec/kernel.json with absolute paths and runs `jupyter kernelspec install`.
+static bool install_kernelspec(Cmd *cmd)
+{
+    String_Builder root = {0}; // current directory, escaped for JSON
+    for (const char *c = get_current_dir_temp(); *c; c++) {
+        if (*c == '\\') da_append(&root, '\\');
+        da_append(&root, *c);
+    }
+    sb_append_null(&root);
+
+    String_Builder json = {0};
+    sb_appendf(&json,
+        "{\n"
+        "  \"argv\": [\"%s/" BUILD_DIR "HJNKernel" EXE "\", \"{connection_file}\", \"%s/" BUILD_DIR "ckernel" EXE "\"],\n"
+        "  \"display_name\": \"C\",\n"
+        "  \"language\": \"c\"\n"
+        "}\n", root.items, root.items);
+
+    if (!mkdir_if_not_exists(BUILD_DIR "kernelspec")) return false;
+    if (!write_entire_file(BUILD_DIR "kernelspec/kernel.json", json.items, json.count)) return false;
+    cmd_append(cmd, "jupyter", "kernelspec", "install", "--user", "--name", "c", BUILD_DIR "kernelspec");
+    return cmd_run(cmd);
+}
+
 int main(int argc, char **argv)
 {
     GO_REBUILD_URSELF(argc, argv);
@@ -36,5 +77,7 @@ int main(int argc, char **argv)
 
     Cmd cmd = {0};
     if (!build_bridge(&cmd)) return 1;
+    if (!build_ckernel(&cmd)) return 1;
+    if (argc > 1 && strcmp(argv[1], "install") == 0 && !install_kernelspec(&cmd)) return 1;
     return 0;
 }

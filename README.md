@@ -32,6 +32,22 @@ On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and br
 
 [tests/echo_kernel.py](tests/echo_kernel.py) is a complete kernel in about 30 lines.
 
+## The C kernel
+
+[ckernel.c](ckernel.c) is a kernel for C, written in C with [nob.h](https://github.com/tsoding/nob.h).
+It needs a C compiler at run time (`cc` by default, `cl.exe` if the kernel itself was built with MSVC;
+set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
+
+* a cell that compiles at file scope (includes, types, functions, globals) is a **definition**;
+  running the same cell again replaces it,
+* a cell that defines `main()` is a **whole program** and is just run,
+* any other cell becomes the **body of `main()`**, compiled together with all definitions and run.
+
+Every run is a fresh process, so definitions persist between cells but variable values do not.
+Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
+code is its id, so after editing a definition there, restart the kernel.
+See [examples/hello_c.ipynb](examples/hello_c.ipynb).
+
 ## Building
 
 HJNKernel depends on [libzmq](https://github.com/zeromq/libzmq) and the header-only [cppzmq](https://github.com/zeromq/cppzmq).
@@ -40,18 +56,20 @@ With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
 
 ```bash
 cc -o nob nob.c    # once; with MSVC: cl nob.c
-./nob              # builds build/HJNKernel
+./nob              # builds build/HJNKernel and build/ckernel
+./nob install      # ...and registers the C kernel with Jupyter
 ```
 
 On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`). With MSVC, set the
 libzmq/cppzmq paths at the top of `nob.c`. nob rebuilds itself whenever `nob.c` changes.
 
-Visual Studio: open `HJNKernel.sln` and point the include/library directories of the project at your libzmq and cppzmq.
+Visual Studio: open `HJNKernel.sln` (projects `HJNKernel` and `ckernel`) and point the include/library
+directories of the `HJNKernel` project at your libzmq and cppzmq.
 
 ## Registering a kernel with Jupyter
 
-A kernel spec is a directory with a `kernel.json`. HJNKernel takes the connection file first, then the
-command that starts your kernel:
+`./nob install` does this for the C kernel. For any other kernel: a kernel spec is a directory with a
+`kernel.json`. HJNKernel takes the connection file first, then the command that starts your kernel:
 
 ```json
 {
@@ -71,4 +89,4 @@ pip install jupyter_client
 python tests/test_bridge.py            # or: python tests/test_bridge.py path/to/HJNKernel
 ```
 
-The test starts HJNKernel with the echo kernel and talks to it the way Jupyter does.
+The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter does.
