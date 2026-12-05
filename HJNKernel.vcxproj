@@ -171,7 +171,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="jp_comm.hpp" />
-    <ClInclude Include="ghci_bridge.hpp" />
+    <ClInclude Include="kernel_process.hpp" />
     <ClInclude Include="jp_history.hpp" />
     <ClInclude Include="jp_exec.hpp" />
     <ClInclude Include="json_parser.hpp" />

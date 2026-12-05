@@ -1,67 +1,100 @@
-Warining this is a toy, small project that does not guarantee correctness or suport. For any real use case you are advised to use https://github.com/IHaskell/IHaskell instead.
+Warning: this is a toy, small project that does not guarantee correctness or support.
 
-# HJNKernel - Haskell Jupyter Notebook Kernel
+# HJNKernel - bring your own Jupyter kernel
 
-A custom Jupyter kernel implementation that enables interactive Haskell programming in Jupyter lab notebooks through GHCi (Glasgow Haskell Compiler Interactive).
+HJNKernel speaks the Jupyter messaging protocol (v5.3, over ZeroMQ) and hands every cell to a separate
+*kernel process* that you provide. The kernel can be written in any language: it never sees ZeroMQ or JSON
+messages, it only reads and writes small frames on its stdin/stdout.
 
-## Overview
+```
+JupyterLab  <--ZeroMQ-->  HJNKernel  <--stdin/stdout frames-->  your kernel
+```
 
-HJNKernel is a C++ implementation of the Jupyter kernel protocol that communicates with GHCi to execute Haskell code interactively. The kernel supports the full Jupyter messaging protocol, including code execution.
+## Kernel protocol
 
-A custom JSON parser handles message serialization and deserialization, while custom SHA-256 message authentication is just a pro forma implementation since Jupyter lab signs the messages by default even when both client and kernel are run locally.
+Every message, in both directions, is a frame: a header line `<tag> <length>\n` followed by exactly
+`<length>` bytes of payload. Tags are lowercase words; unknown tags must be ignored.
 
-## Usage
+| direction        | tag      | payload                                                                 |
+|------------------|----------|-------------------------------------------------------------------------|
+| kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}` |
+| bridge -> kernel | `cell`   | optional, right before `exec`: id of the notebook cell (when the frontend sends one) |
+| bridge -> kernel | `exec`   | code of the cell to run                                                  |
+| kernel -> bridge | `stdout` | output to show (any number of frames)                                   |
+| kernel -> bridge | `stderr` | output to show as stderr                                                |
+| kernel -> bridge | `ok`     | the cell finished successfully (empty payload)                          |
+| kernel -> bridge | `error`  | the cell failed; payload is the message to show                         |
 
-A look into examples: (examples/Fourier.ipynb, examples/Mandelbrot.ipynb, examples/Newton.ipynb) should give the right idea about how the project is meant to be used.
+Every `exec` is answered by zero or more `stdout`/`stderr` frames and then exactly one `ok` or `error`.
+The kernel's stderr is not part of the protocol: it is passed through to Jupyter's log.
+If the kernel process exits, HJNKernel exits too and Jupyter restarts both.
 
-In general both single and multi-line code cells are send to ghci using paste mode (:{ \code here\ :}). Multi-line code cells are expected to house top level definitions and one line cells expressions based on the definitions from multi-line cells. This is a major limitation that was taken on for the sake of simplicity of the kernel implementation.
+Interrupting: on Linux/macOS the process group of HJNKernel (which Jupyter starts as a new session) gets
+`SIGINT`. HJNKernel ignores it and the kernel decides: the C kernel survives and only the running
+program dies; a kernel that does nothing simply exits and is restarted. On Windows the kernel and
+everything it started are terminated, and Jupyter restarts the kernel.
+On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and breaks frame lengths).
 
-## Dependencies
+[tests/echo_kernel.py](tests/echo_kernel.py) is a complete kernel in about 30 lines.
 
-Kernel executable depends on ZeroMQ. Project only makes sense with GHC and Jupyter installed.
+## The C kernel
 
-## Installation
+[ckernel.c](ckernel.c) is a kernel for C, written in C with [nob.h](https://github.com/tsoding/nob.h).
+It needs a C compiler at run time (`cc` by default, `cl.exe` if the kernel itself was built with MSVC;
+set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
 
-### Building the Kernel
+* a cell that compiles at file scope (includes, types, functions, globals) is a **definition**;
+  running the same cell again replaces it,
+* a cell that defines `main()` is a **whole program** and is just run,
+* any other cell becomes the **body of `main()`**, compiled together with all definitions and run.
 
-Project is setup with Visual Studio, but should be relatevly easy to build using mingw on Windows as well. Only `ghci_bridge.hpp` still depends on windows.h; the protocol code itself is portable.
+Every run is a fresh process, so definitions persist between cells but variable values do not.
+Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
+they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
+Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
+code is its id, so after editing a definition there, restart the kernel.
+See [examples/hello_c.ipynb](examples/hello_c.ipynb).
 
-### Kernel Installation and Registration
+## Building
 
-Once the kernel executable is successfully built, the next step is to install and register it with Jupyter. 
+HJNKernel depends on [libzmq](https://github.com/zeromq/libzmq) and the header-only [cppzmq](https://github.com/zeromq/cppzmq).
 
-The kernel specification file should be structured as follows, with paths adjusted to match your installation:
+With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
+
+```bash
+cc -o nob nob.c    # once; with MSVC: cl nob.c
+./nob              # builds build/HJNKernel and build/ckernel
+./nob install      # ...and registers the C kernel with Jupyter
+```
+
+On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`). With MSVC, set the
+libzmq/cppzmq paths at the top of `nob.c`. nob rebuilds itself whenever `nob.c` changes.
+
+Visual Studio: open `HJNKernel.sln` (projects `HJNKernel` and `ckernel`) and point the include/library
+directories of the `HJNKernel` project at your libzmq and cppzmq.
+
+## Registering a kernel with Jupyter
+
+`./nob install` does this for the C kernel. For any other kernel: a kernel spec is a directory with a
+`kernel.json`. HJNKernel takes the connection file first, then the command that starts your kernel:
 
 ```json
 {
-  "argv": [
-    "C:\\path\\to\\your\\HJNKernel.exe",
-    "{connection_file}"
-  ],
-  "display_name": "Haskell (GHCi)",
-  "language": "haskell",
-  "interrupt_mode": "message",
-  "env": {
-    "PATH": "C:\\path\\to\\ghc\\bin;%PATH%"
-  }
+  "argv": ["C:\\path\\to\\HJNKernel.exe", "{connection_file}", "python", "C:\\path\\to\\tests\\echo_kernel.py"],
+  "display_name": "Echo",
+  "language": "text",
+  "interrupt_mode": "message"
 }
 ```
 
-The most straightforward approach is to use the `jupyter kernelspec install` command, which copies the kernel specification to the appropriate system or user directory. Navigate to the directory containing your kernel specification and run:
+Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is the directory holding
+`kernel.json`) and check with `jupyter kernelspec list`. A new notebook type appears in Launcher > Notebook.
+
+## Tests
 
 ```bash
-jupyter kernelspec install ./haskell --user
+pip install jupyter_client
+python tests/test_bridge.py            # or: python tests/test_bridge.py path/to/HJNKernel
 ```
-Verify the kernel installation by listing available kernels with `jupyter kernelspec list`. Your Haskell kernel should appear in the output, indicating that Jupyter has successfully discovered and registered the kernel specification. If everything is correct you should see a new notebook type in Launcher > Notebook.
 
-Alternativly you can "install" manualy. Jupyter kernels are defined by a `kernel.json` file that specifies how to launch the kernel and provides metadata about its capabilities.  Create a directory for your kernel specification, typically named `haskell` or `hjnkernel`, but location for that may vary.
-
-The `argv` field specifies the command line used to launch the kernel, including the path to your compiled HJNKernel.exe and the connection file placeholder that Jupyter will replace with the actual connection file path.
-
-## Testing Framework
-
-The HJNKernel includes a few python test scripts allowing to test the kernel without the use of jupyter lab.
-
-## Protocol Implementation
-
-The HJNKernel implements Jupyter messaging protocol version 5.3. Not all message types are supported yet.
+The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter does.

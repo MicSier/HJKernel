@@ -7,11 +7,53 @@
 #include "jp_exec.hpp"
 #include "jp_comm.hpp"
 #include "jp_history.hpp"
-#include "ghci_bridge.hpp"
+#include "kernel_process.hpp"
+#include <thread>
+
+// Exit without running destructors: the other threads may still be using their sockets.
+[[noreturn]] void quit(int code) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let ZeroMQ deliver the last messages
+    std::_Exit(code);
+}
+
+// The control channel has its own thread so that interrupts work while a cell is running.
+void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& language_info, const std::string& key) {
+    while (true) {
+        Message req;
+        if (!recv_message(control, req)) continue;
+
+        std::string msg_type = req.header["msg_type"].s;
+        JsonValue content = json_object();
+        content.o["status"] = json_string("ok");
+
+        if (msg_type == "interrupt_request") {
+            kernel.interrupt();
+            reply(control, req, "interrupt_reply", content, key);
+        }
+        else if (msg_type == "shutdown_request") {
+            content.o["restart"] = json_bool(req.content["restart"].b);
+            reply(control, req, "shutdown_reply", content, key);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            kernel.kill_all(); // on POSIX this includes us
+            quit(0);
+        }
+        else if (msg_type == "kernel_info_request") {
+            send_kernel_info_reply(control, req, language_info, key);
+        }
+    }
+}
+
+// Heartbeat: echo every ping.
+void serve_heartbeat(zmq::socket_t& hb) {
+    while (true) {
+        zmq::message_t ping;
+        if (hb.recv(ping)) hb.send(ping, zmq::send_flags::none);
+    }
+}
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::cerr << "Usage: HJNKernel <connection_file>\n";
+    if (argc < 3) {
+        std::cerr << "Usage: HJNKernel <connection_file> <kernel> [kernel args...]\n";
         return 1;
     }
 
@@ -20,6 +62,15 @@ int main(int argc, char* argv[]) {
         std::cerr << "Could not read connection file.\n";
         return 1;
     }
+
+    // The kernel introduces itself with an "info" frame holding Jupyter's language_info.
+    KernelProcess kernel;
+    std::string tag, info;
+    if (!kernel.start(argv + 2) || !kernel.read_frame(tag, info) || tag != "info") {
+        std::cerr << "Kernel '" << argv[2] << "' did not start (expected an info frame first).\n";
+        return 1;
+    }
+    JsonValue language_info = parse_json(info);
 
     JsonValue conn = parse_json(conn_json);
     std::string key = conn["key"].s;
@@ -39,12 +90,13 @@ int main(int argc, char* argv[]) {
     zmq::socket_t hb(ctx, zmq::socket_type::rep);
     hb.bind(addr("hb_port"));
 
-    GHCiBridge ghci;
-    ghci.start();
+    std::thread(serve_control, std::ref(control), std::ref(kernel), std::cref(language_info), std::cref(key)).detach();
+    std::thread(serve_heartbeat, std::ref(hb)).detach();
 
     size_t exec_counter = 0;
+    bool alive = true;
 
-    while (true) {
+    while (alive) {
         Message req;
         if (!recv_message(shell, req)) continue;
 
@@ -52,7 +104,7 @@ int main(int argc, char* argv[]) {
         send_status(iopub, req, "busy", key);
 
         if (msg_type == "kernel_info_request") {
-            send_kernel_info_reply(shell, req, key);
+            send_kernel_info_reply(shell, req, language_info, key);
         }
         else if (msg_type == "history_request") {
             handle_history_request(shell, req, key);
@@ -67,14 +119,7 @@ int main(int argc, char* argv[]) {
             handle_comm_info_request(shell, req, key);
         }
         else if (msg_type == "execute_request") {
-            if (!req.content["silent"].b && req.content["store_history"].b)
-                exec_counter++;
-
-            std::string code = req.content["code"].s;
-            send_execute_input(iopub, req, code, exec_counter, key);
-            std::string ghci_result = ghci.send(code);
-            send_execute_result(iopub, req, ghci_result, exec_counter, key);
-            send_execute_reply(shell, req, exec_counter, key);
+            alive = handle_execute_request(shell, iopub, kernel, req, exec_counter, key);
         }
         else {
             std::cerr << "Unhandled message type " << msg_type << std::endl;
@@ -83,6 +128,6 @@ int main(int argc, char* argv[]) {
         send_status(iopub, req, "idle", key);
     }
 
-    ghci.stop();
-    return 0;
+    // The kernel process died. Exit so that Jupyter restarts us (and with us, the kernel).
+    quit(1);
 }
