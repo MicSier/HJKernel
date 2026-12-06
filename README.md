@@ -46,11 +46,16 @@ set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
 * a cell that compiles at file scope (includes, types, functions, globals) is a **definition**;
   running the same cell again replaces it,
 * a cell that defines `main()` is a **whole program** and is just run,
-* any other cell becomes the **body of `main()`**, compiled together with all definitions and run.
+* any other cell is a **statement cell**: it becomes the body of a function, compiled together with all
+  definitions into a shared library that a long-lived host process ([hjhost.c](hjhost.c)) loads and calls.
+  Its output reaches the notebook line by line while it runs. A crash, an interrupt or `exit()` ends the
+  host, and the next cell starts a new one. (On Windows statement cells still run as a program, and their
+  output arrives when they end.)
 
-Every run is a fresh process, so definitions persist between cells but variable values do not.
+Every statement cell gets a new library, so definitions persist between cells but variable values do not.
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
+A line `//%time` in a cell prints how long it took to build, load and run.
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).
@@ -63,7 +68,7 @@ With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
 
 ```bash
 cc -o nob nob.c    # once; with MSVC: cl nob.c
-./nob              # builds build/HJNKernel and build/ckernel
+./nob              # builds build/HJNKernel, build/ckernel and build/hjhost
 ./nob install      # ...and registers the C kernel with Jupyter
 ```
 
