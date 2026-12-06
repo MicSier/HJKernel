@@ -6,6 +6,7 @@ and run a small notebook through tests/bench.py.
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -34,7 +35,8 @@ def start(kernel_cmd):
 
 
 def execute(kc, code, metadata=None, meanwhile=None):
-    """Runs a cell (and meanwhile(), if given); returns (execute_reply content, IOPub messages between busy and idle)."""
+    """Runs a cell (and meanwhile(), if given); returns (execute_reply content, IOPub messages between busy and idle).
+    Each message gets "received", the time.monotonic() at which it arrived."""
     content = {"code": code, "silent": False, "store_history": True,
                "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}
     msg = kc.session.msg("execute_request", content, metadata=metadata or {})
@@ -44,6 +46,7 @@ def execute(kc, code, metadata=None, meanwhile=None):
     outputs = []
     while True:
         m = kc.get_iopub_msg(timeout=30)
+        m["received"] = time.monotonic()
         if m["parent_header"].get("msg_id") != msg["header"]["msg_id"]:
             continue
         if m["msg_type"] == "status":
@@ -120,6 +123,29 @@ def test_c():
         assert streams(run('printf("%d\\n", ANSWER);', "print")[1]) == "42\n"
         reply, out = run('//%ldflags: -lnosuchlib\nputs("x");', "link")
         assert reply["status"] == "error" and "nosuchlib" in reply["evalue"]
+
+        if os.name != "nt":  # statement cells run in the host process
+            # output reaches Jupyter while the cell is still running
+            assert run("#include <unistd.h>", "unistd")[0]["status"] == "ok"
+            reply, out = run('puts("first"); sleep(2); puts("second");', "sleepy")
+            assert reply["status"] == "ok" and streams(out) == "first\nsecond\n"
+            first = next(m["received"] for m in out if m["msg_type"] == "stream")
+            assert out[-1]["received"] - first > 1.5, "the first line arrived only when the cell ended"
+
+            # a crash kills only the host; its output so far is kept, and the next cell gets a new host
+            reply, out = run('puts("before"); int *p = 0; *p = 1;', "crash")
+            assert reply["status"] == "error" and "signal 11" in reply["evalue"] and streams(out) == "before\n"
+            assert streams(run('printf("%d\\n", square(2));', "print")[1]) == "8\n"
+
+            # a call to a function that does not exist fails at build time, as for a program
+            reply, out = run("no_such_function();", "missing")
+            assert reply["status"] == "error" and "no_such_function" in reply["evalue"]
+
+            # "//%time" prints build, load and run times after the cell's output
+            reply, out = run('//%time\nputs("timed");', "timed")
+            assert re.fullmatch(r"timed\ntime: build [0-9.]+ ms, load [0-9.]+ ms, run [0-9.]+ ms\n", streams(out))
+            reply, out = run("//%time\nint timed_definition;", "timed-def")
+            assert re.fullmatch(r"time: build [0-9.]+ ms\n", streams(out))
 
         assert kc.hb_channel.is_beating()
 

@@ -1,7 +1,7 @@
 // Build script (https://github.com/tsoding/nob.h). Bootstrap once, then just run ./nob:
 //
 //     cc -o nob nob.c      (MSVC: cl nob.c)
-//     ./nob                builds build/HJNKernel and build/ckernel
+//     ./nob                builds build/HJNKernel, build/ckernel and (not on Windows) build/hjhost
 //     ./nob install        ... and registers the C kernel with Jupyter
 //
 // nob rebuilds itself whenever this file changes.
@@ -42,7 +42,13 @@ static bool build_ckernel(Cmd *cmd)
 #else
     cmd_append(cmd, "cc", "-Wall", "-Wextra", "-o", BUILD_DIR "ckernel", "ckernel.c");
 #endif
-    return cmd_run(cmd);
+    if (!cmd_run(cmd)) return false;
+#ifndef _WIN32
+    // The process that runs statement cells; ckernel finds it next to itself.
+    cmd_append(cmd, "cc", "-Wall", "-Wextra", "-o", BUILD_DIR "hjhost", "hjhost.c", "-ldl");
+    if (!cmd_run(cmd)) return false;
+#endif
+    return true;
 }
 
 // Writes build/kernelspec/kernel.json with absolute paths and runs `jupyter kernelspec install`.
