@@ -1,8 +1,10 @@
-"""End-to-end tests: run HJNKernel with echo_kernel.py and with the C kernel, talking to them like Jupyter does.
+"""End-to-end tests: run HJNKernel with echo_kernel.py and with the C kernel, talking to them like Jupyter does,
+and run a small notebook through tests/bench.py.
 
-    pip install jupyter_client
+    pip install jupyter_client nbclient
     python tests/test_bridge.py [path/to/HJNKernel]   (default: build/HJNKernel)
 """
+import json
 import os
 import signal
 import subprocess
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 
+import nbformat
 from jupyter_client import BlockingKernelClient
 from jupyter_client.connect import write_connection_file
 
@@ -144,7 +147,49 @@ def test_c():
         proc.kill()
 
 
+def test_bench():
+    tmp = tempfile.mkdtemp()
+    # a kernel spec of its own, so the test needs no `./nob install`
+    os.makedirs(os.path.join(tmp, "kernels", "hjtest"))
+    with open(os.path.join(tmp, "kernels", "hjtest", "kernel.json"), "w") as f:
+        json.dump({"argv": [os.path.abspath(BRIDGE), "{connection_file}", os.path.abspath(CKERNEL)],
+                   "display_name": "C (test)", "language": "c"}, f)
+    env = dict(os.environ, JUPYTER_PATH=tmp)
+
+    nb = nbformat.v4.new_notebook(metadata={"kernelspec": {"name": "hjtest", "display_name": "C (test)", "language": "c"}})
+    nb.cells = [nbformat.v4.new_code_cell("#include <stdio.h>", execution_count=1),
+                nbformat.v4.new_code_cell('printf("%d\\n", 6 * 7);', execution_count=2,
+                                          outputs=[nbformat.v4.new_output("stream", name="stdout", text="42\n")])]
+    path = os.path.join(tmp, "nb.ipynb")
+
+    def bench(name, *args):
+        nbformat.write(nb, path)
+        out = os.path.join(tmp, name + ".json")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), path, "-o", out, *args],
+                           env=env, capture_output=True, text=True, timeout=120)
+        return r, out
+
+    r, first = bench("first", "-n", "2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    with open(first) as f:
+        data = json.load(f)
+    assert [c["result"] for c in data["cells"]] == ["same", "same"]
+    assert [len(c["ms"]) for c in data["cells"]] == [2, 2] and data["total_median_ms"] > 0
+
+    r, _ = bench("compared", "-n", "1", "--compare", first)
+    assert r.returncode == 0 and "baseline" in r.stdout, r.stdout + r.stderr
+
+    nb.cells[1].outputs[0].text = "41\n"  # the stored output no longer matches
+    r, _ = bench("differs", "-n", "1")
+    assert r.returncode == 1 and "DIFFERS" in r.stdout, r.stdout + r.stderr
+
+    nb.cells[1].source = "printf(nope);"  # the cell fails
+    r, _ = bench("fails", "-n", "1")
+    assert r.returncode == 1 and "ERROR" in r.stdout, r.stdout + r.stderr
+
+
 if __name__ == "__main__":
     test_echo()
     test_c()
+    test_bench()
     print("ok")
