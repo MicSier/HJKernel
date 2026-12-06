@@ -67,7 +67,8 @@ cc -o nob nob.c    # once; with MSVC: cl nob.c
 ./nob install      # ...and registers the C kernel with Jupyter
 ```
 
-On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`). With MSVC, set the
+On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`; for a full development
+setup on Arch Linux see [docs/arch.md](docs/arch.md)). With MSVC, set the
 libzmq/cppzmq paths at the top of `nob.c`. nob rebuilds itself whenever `nob.c` changes.
 
 Visual Studio: open `HJNKernel.sln` (projects `HJNKernel` and `ckernel`) and point the include/library
@@ -93,8 +94,12 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 ## Tests
 
 ```bash
-pip install jupyter_client
+pip install jupyter_client nbclient
 python tests/test_bridge.py            # or: python tests/test_bridge.py path/to/HJNKernel
 ```
 
 The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter does.
+CI runs them on every pull request.
+
+`python tests/bench.py NOTEBOOK` runs a notebook through the installed kernel and times every cell; see
+[docs/arch.md](docs/arch.md#timing-a-notebook).
