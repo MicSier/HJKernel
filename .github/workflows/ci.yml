@@ -22,6 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # RG's notebook, for test_rg_persistent
+      - uses: actions/checkout@v6
+        with:
+          repository: MicSier/RG
+          path: RG
+
       # gcc is preinstalled; tcc and GMP are not used by the tests yet but later steps need them.
       - name: Install libraries and TinyCC
         run: |
@@ -46,3 +52,5 @@ jobs:
 
       - name: Test
         run: python tests/test_bridge.py
+        env:
+          RG_DIR: RG

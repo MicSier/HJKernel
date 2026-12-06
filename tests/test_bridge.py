@@ -147,6 +147,30 @@ def test_c():
             reply, out = run("//%time\nint timed_definition;", "timed-def")
             assert re.fullmatch(r"time: build [0-9.]+ ms\n", streams(out))
 
+        if sys.platform.startswith("linux"):  # globals keep their values from one statement cell to the next
+            assert run("int counter = 0;", "counter")[0]["status"] == "ok"
+            for expected in ("1\n", "2\n", "3\n"):
+                assert streams(run('counter++; printf("%d\\n", counter);', "count")[1]) == expected
+            reply, out = run("int counter = 0;", "counter")  # running a definition again resets its globals
+            assert streams(out, "stderr") == "reset: counter (definition re-run)\n"
+            assert streams(run('counter++; printf("%d\\n", counter);', "count")[1]) == "1\n"
+
+            run("int a[3];", "array")
+            run("a[0] = 7;", "set-a")
+            assert streams(run("int a[4];", "array")[1], "stderr") == "reset: a (definition re-run)\n"
+            assert streams(run('printf("%d\\n", a[0]);', "get-a")[1]) == "0\n"
+
+            # a global whose size another cell changes starts again from its initializer
+            for code, cell_id in (("#define N 3", "n"), ("int b[N];", "b"), ("b[0] = 7;", "set-b"), ("#define N 4", "n")):
+                assert run(code, cell_id)[0]["status"] == "ok"
+            reply, out = run('printf("%d\\n", b[0]);', "get-b")
+            assert streams(out, "stderr") == "reset: b (size changed)\n" and streams(out) == "0\n"
+
+            # earlier libraries stay loaded, so a pointer into one still works
+            run("const char *message;", "message")
+            run('message = "set in an earlier cell";', "set-message")
+            assert streams(run("puts(message);", "use-message")[1]) == "set in an earlier cell\n"
+
         assert kc.hb_channel.is_beating()
 
         if os.name != "nt":  # on Windows an interrupt restarts the kernel instead
@@ -173,14 +197,18 @@ def test_c():
         proc.kill()
 
 
-def test_bench():
-    tmp = tempfile.mkdtemp()
-    # a kernel spec of its own, so the test needs no `./nob install`
+def kernel_spec(tmp):
+    """Environment in which the kernel "hjtest" is this build of the C kernel, so tests need no `./nob install`."""
     os.makedirs(os.path.join(tmp, "kernels", "hjtest"))
     with open(os.path.join(tmp, "kernels", "hjtest", "kernel.json"), "w") as f:
         json.dump({"argv": [os.path.abspath(BRIDGE), "{connection_file}", os.path.abspath(CKERNEL)],
                    "display_name": "C (test)", "language": "c"}, f)
-    env = dict(os.environ, JUPYTER_PATH=tmp)
+    return dict(os.environ, JUPYTER_PATH=tmp)
+
+
+def test_bench():
+    tmp = tempfile.mkdtemp()
+    env = kernel_spec(tmp)
 
     nb = nbformat.v4.new_notebook(metadata={"kernelspec": {"name": "hjtest", "display_name": "C (test)", "language": "c"}})
     nb.cells = [nbformat.v4.new_code_cell("#include <stdio.h>", execution_count=1),
@@ -214,8 +242,38 @@ def test_bench():
     assert r.returncode == 1 and "ERROR" in r.stdout, r.stdout + r.stderr
 
 
+STAGES = ("build_basis();", "build_projector();", "build_hamiltonian();", "decimate();", "solve_recursion();")
+
+
+def test_rg_persistent():
+    """RG's notebook (github.com/MicSier/RG, next to this repository or at $RG_DIR) with every stage run once:
+    the first cell that calls a stage keeps the call, later cells use the globals it computed."""
+    rg = os.path.abspath(os.environ.get("RG_DIR", os.path.join(HERE, "..", "..", "RG")))
+    if not os.path.exists(os.path.join(rg, "rsrg_ising.ipynb")) or not sys.platform.startswith("linux"):
+        print("skipped test_rg_persistent: needs Linux and RG at", rg)
+        return
+    nb = nbformat.read(os.path.join(rg, "rsrg_ising.ipynb"), as_version=4)
+    called = set()
+    for cell in nb.cells:
+        if cell.cell_type == "code":
+            lines = cell.source.split("\n")
+            cell.source = "\n".join(l for l in lines if l.strip() not in STAGES or l.strip() not in called)
+            called |= {l.strip() for l in lines if l.strip() in STAGES}
+    nb.cells[1].source = nb.cells[1].source.replace("//%cflags: -I.", "//%cflags: -I" + rg)
+    assert not any(stage in nb.cells[-2].source for stage in STAGES)  # the heat-capacity cell
+    nb.metadata.kernelspec.name = "hjtest"
+
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "rsrg_persistent.ipynb")
+    nbformat.write(nb, path)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), path, "-n", "1", "-o", os.path.join(tmp, "b.json")],
+                       env=kernel_spec(tmp), capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr  # every output as in the original notebook
+
+
 if __name__ == "__main__":
     test_echo()
     test_c()
     test_bench()
+    test_rg_persistent()
     print("ok")
