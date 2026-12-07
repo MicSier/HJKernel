@@ -180,6 +180,28 @@ def test_c():
             assert streams(out) == "3\n" and streams(out, "stderr") == "cell:1: warning: implicit declaration of function 'abs'\n"
             assert streams(run('puts("quiet");', "quiet")[1], "stderr") == ""
 
+            # a definition that TinyCC cannot compile is named by its error at file scope
+            reply, out = run("#include <link.h>", "link")
+            assert "bits/link.h" not in streams(out, "stderr") and re.fullmatch(r'note: .*"link\.h:[0-9]+: error: .*"\n', streams(out, "stderr"))
+            run("int no_link;", "link")
+
+            # glibc 2.41 and later load a library only if it has a GNU_STACK program header, which TinyCC does not write
+            reply, out = run("""#include <elf.h>
+#include <string.h>
+struct dl_phdr_info { Elf64_Addr dlpi_addr; const char *dlpi_name; const Elf64_Phdr *dlpi_phdr; Elf64_Half dlpi_phnum; };
+int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data);
+static int count_cells(struct dl_phdr_info *info, size_t size, void *counts)
+{
+    int ok = 0;
+    for (int i = 0; strstr(info->dlpi_name, "/cell") && i < info->dlpi_phnum; i++)
+        ok |= info->dlpi_phdr[i].p_type == PT_GNU_STACK && !(info->dlpi_phdr[i].p_flags & PF_X);
+    ((int *)counts)[ok] += strstr(info->dlpi_name, "/cell") != 0;
+    return (int)(size * 0);
+}""", "phdr-def")
+            assert reply["status"] == "ok" and streams(out, "stderr") == ""
+            reply, out = run('int counts[2] = {0, 0}; dl_iterate_phdr(count_cells, counts); printf("%d %d\\n", counts[0], counts[1] > 0);', "phdr")
+            assert streams(out) == "0 1\n", "cell libraries without a GNU_STACK program header: " + streams(out)
+
             # "//%cc:" chooses the compiler for the session
             run("//%cc: cc", "choose")
             assert streams(run(which, "which")[1]) == "cc\n"

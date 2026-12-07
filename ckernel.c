@@ -63,6 +63,7 @@ static Globals resets = {0};          // names whose values the next library doe
 static History saved = {0};           // one per host checkpoint, the newest last: the workspace before a cell
 static char session_cc[256];          // the compiler chosen for the session (see main())
 static const char *build_cc;          // the compiler of the build in progress
+static String_Builder scope_log = {0}; // what it said when the cell did not compile at file scope
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -205,6 +206,10 @@ static void append_flags(Cmd *cmd, const char *magic)
     }
 }
 
+#ifdef __linux__
+static bool add_gnu_stack(const char *path);
+#endif
+
 static bool is_tcc(const char *cc)
 {
     const char *slash = strrchr(cc, '/');
@@ -242,6 +247,9 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     failures.count = 0;
     bool ok = cmd_run(&cmd, .stdout_path = out, .stderr_path = err);
     cmd_free(cmd);
+#ifdef __linux__
+    if (ok && kind == LIBRARY && tcc) ok = add_gnu_stack(target);
+#endif
     log->count = 0;
     read_entire_file(out, log);
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -465,6 +473,35 @@ static void read_globals(const char *path, Globals *out)
         }
     }
     sb_free(file);
+}
+
+// glibc 2.41 and later refuse to load a library without a GNU_STACK program header, which TinyCC does not
+// write. Appends a copy of the program headers with one added (stack not executable) to the file, and points
+// the ELF header at it: the loader reads program headers from anywhere in the file.
+static bool add_gnu_stack(const char *path)
+{
+    String_Builder file = {0};
+    Elf64_Ehdr eh;
+    bool ok = read_entire_file(path, &file) && file.count >= sizeof eh && memcmp(file.items, ELFMAG, SELFMAG) == 0;
+    if (ok) memcpy(&eh, file.items, sizeof eh);
+    size_t size = ok ? eh.e_phnum * sizeof(Elf64_Phdr) : 0;
+    ok = ok && file.items[EI_CLASS] == ELFCLASS64 && eh.e_phoff + size <= file.count;
+    Elf64_Phdr *ph = ok ? malloc(size + sizeof(Elf64_Phdr)) : NULL;
+    if (ph) memcpy(ph, file.items + eh.e_phoff, size);
+    bool has = false;
+    for (size_t i = 0; ph && i < eh.e_phnum; i++) has |= ph[i].p_type == PT_GNU_STACK;
+    if (ph && !has) {
+        ph[eh.e_phnum] = (Elf64_Phdr){ .p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16 };
+        while (file.count % 8 != 0) da_append(&file, '\0');
+        eh.e_phoff = file.count;
+        eh.e_phnum++;
+        sb_append_buf(&file, (const char *)ph, size + sizeof(Elf64_Phdr));
+        memcpy(file.items, &eh, sizeof eh);
+        ok = write_entire_file(path, file.items, file.count);
+    }
+    free(ph);
+    sb_free(file);
+    return ok;
 }
 
 // The copies that carry the workspace over into the library about to be loaded: every global with the
@@ -695,6 +732,10 @@ static Built build(const char *id, const char *code, const char *lib, const char
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
     bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
+    if (!file_scope) {
+        scope_log.count = 0;
+        sb_append_buf(&scope_log, log->items, log->count);
+    }
     if (file_scope && is_tcc(build_cc)) { // TinyCC takes "f();" or "x = 1;" here too, as old-style declarations
         const char *tcc = build_cc;
         build_cc = "cc";
@@ -735,11 +776,12 @@ static void run_cell(const char *id, const char *code)
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
         Built built = build(id, code, lib, exe, &log);
         if (built == CELL_FAILED && is_tcc(build_cc)) { // TinyCC lacks parts of C, complex numbers for one
-            const char *reason = first_error(&log);
+            const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
             retried = true;
             build_cc = "cc";
             built = build(id, code, lib, exe, &log);
             fell_back = built != CELL_FAILED;
+            const char *reason = built == CELL_DEFINITION ? at_file_scope : as_statement;
             if (built == CELL_DEFINITION)
                 send_text("stderr", temp_sprintf("note: cells build with cc while this definition is in use: tcc reported \"%s\"\n", reason));
             else if (fell_back)
