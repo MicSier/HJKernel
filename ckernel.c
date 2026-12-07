@@ -7,12 +7,14 @@
 // output reaches the notebook while it runs. Each statement cell gets a new library; on Linux the
 // host copies every global whose name and size are unchanged from the previous library into it, so
 // globals keep their values from cell to cell. Re-running a definition cell resets the globals it
-// defines to their initializers. (On Windows there is no host yet: the function is main() and the
+// defines to their initializers. The host keeps checkpoints of the state before each of the last
+// three statement cells: a crash or an interrupt rolls back to before the cell, and a cell "//%undo"
+// goes back to before the last one. (On Windows there is no host yet: the function is main() and the
 // cell runs as a program, so globals start fresh every time.)
 //
 // Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
 // linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
-// A line "//%time" in a cell prints how long it took to build, load and run.
+// A line "//%time" in a cell prints how long it took to build, load, fork and run.
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
@@ -33,6 +35,7 @@
 #  include <unistd.h>
 #  ifdef __linux__
 #    include <elf.h>
+#    include <sys/prctl.h>
 #  endif
 #  define NULL_DEVICE "/dev/null"
 #  define EXE ""
@@ -42,6 +45,8 @@ typedef struct { char *id, *code; } Def;
 typedef struct { Def *items; size_t count, capacity; } Defs;
 typedef struct { char *name; size_t addr, size; } Global; // addr: where it is in its library
 typedef struct { Global *items; size_t count, capacity; } Globals;
+typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
+typedef struct { Saved *items; size_t count, capacity; } History;
 typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
 
 static Defs defs = {0};
@@ -50,6 +55,7 @@ static char dir[1024];               // scratch directory for the generated sour
 static String_Builder failures = {0}; // what nob reports about failed commands ("exited with exit code 3", ...)
 static Globals workspace = {0};       // globals of the library loaded last in the host: where the values are
 static Globals resets = {0};          // names whose values the next library does not take over
+static History saved = {0};           // one per host checkpoint, the newest last: the workspace before a cell
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -251,9 +257,12 @@ static bool run_program(const char *exe, double *run_ms, String_Builder *error)
 }
 
 #ifndef _WIN32
-// The host process (hjhost.c) that runs statement cells: started for the first one, and again after it dies.
-static struct { pid_t pid; int commands, answers, out, err; } host = { .pid = -1 };
+// The host processes (hjhost.c) that run statement cells: the first is our child, the others descend from
+// it. Started for the first statement cell, and again once all have ended.
+static struct { int commands, answers, out, err; } host = { -1, -1, -1, -1 };
+static String_Builder answers = {0}; // bytes from the answers pipe not used yet, kept NUL-terminated
 static char host_path[1024];
+typedef enum { HOST_NONE, HOST_OK, HOST_ERROR, HOST_BACK, HOST_ENDED, HOST_GONE } Answer; // GONE: all have ended
 
 static bool start_host(void)
 {
@@ -275,7 +284,6 @@ static bool start_host(void)
         _exit(127);
     }
     close(fds[0][0]); close(fds[1][1]); close(fds[2][1]); close(fds[3][1]);
-    host.pid = pid;
     host.commands = fds[0][1];
     host.answers = fds[1][0];
     host.out = fds[2][0];
@@ -283,21 +291,14 @@ static bool start_host(void)
     fcntl(host.answers, F_SETFL, O_NONBLOCK);
     fcntl(host.out, F_SETFL, O_NONBLOCK);
     fcntl(host.err, F_SETFL, O_NONBLOCK);
+    answers.count = 0;
     return true;
 }
 
 static void close_host(void)
 {
     close(host.commands); close(host.answers); close(host.out); close(host.err);
-    host.pid = -1;
-}
-
-// False when there is no host, or it died while idle (an interrupt between cells).
-static bool host_alive(void)
-{
-    int status;
-    if (host.pid > 0 && waitpid(host.pid, &status, WNOHANG) == host.pid) close_host();
-    return host.pid > 0;
+    host.commands = host.answers = host.out = host.err = -1;
 }
 
 // Sends everything that can be read from fd now as tag frames; false at end of file.
@@ -309,74 +310,58 @@ static bool forward(int fd, const char *tag)
     return n != 0;
 }
 
-// Runs function from library in the host, sending its output while it runs; copies (lines "<from> <to>
-// <size>", see hjhost.c) carry globals over from the library loaded before. loaded tells whether the
-// library is now the host's current one. On failure (an error, a crash, an interrupt, exit() with a
-// code other than 0), error says why.
-static bool host_run(const char *library, const char *function, const char *copies, double *load_ms, double *run_ms,
-                     bool *loaded, String_Builder *error)
+static void send_command(const char *tag, const char *payload)
 {
-    *loaded = false;
-    int status;
-    if (!host_alive() && !start_host()) {
-        sb_appendf(error, "could not start the host process: %s", strerror(errno));
-        return false;
-    }
-
-    String_Builder command = {0};
-    sb_appendf(&command, "%s\n%s\n%s", library, function, copies);
-    const char *header = temp_sprintf("run %zu\n", command.count);
-    signal(SIGPIPE, SIG_IGN); // if the host has just died, writing must not kill us too; reading below notices
+    const char *header = temp_sprintf("%s %zu\n", tag, strlen(payload));
+    signal(SIGPIPE, SIG_IGN); // if the host has just died, writing must not kill us too; reading notices
     (void)!write(host.commands, header, strlen(header));
-    (void)!write(host.commands, command.items, command.count);
+    (void)!write(host.commands, payload, strlen(payload));
     signal(SIGPIPE, SIG_DFL);
-    sb_free(command);
+}
 
-    // Forward stdout and stderr until a whole answer frame has arrived, or the host is gone.
-    String_Builder answer = {0};
+// Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
+// returns HOST_NONE when no answer is waiting.
+static Answer host_answer(bool wait, String_Builder *payload)
+{
     struct pollfd fds[3] = { { host.out, POLLIN, 0 }, { host.err, POLLIN, 0 }, { host.answers, POLLIN, 0 } };
-    size_t header_end = 0, length = 0;
-    char tag[32] = "";
-    bool alive = true, answered = false;
-    while (alive && !answered) {
-        if (poll(fds, 3, -1) < 0 && errno != EINTR) break;
+    bool eof = false;
+    for (;;) {
+        char tag[32] = "", *newline = answers.count > 0 ? memchr(answers.items, '\n', answers.count) : NULL;
+        size_t length = 0, start = newline ? (size_t)(newline - answers.items) + 1 : 0;
+        if (newline) sscanf(answers.items, "%31s %zu", tag, &length);
+        if (newline && answers.count >= start + length) {
+            payload->count = 0;
+            sb_append_buf(payload, answers.items + start, length);
+            sb_append_null(payload);
+            answers.count -= start + length;
+            memmove(answers.items, answers.items + start + length, answers.count + 1); // with the NUL
+            forward(host.out, "stdout"); // the host flushed its output before answering
+            forward(host.err, "stderr");
+            return strcmp(tag, "ok") == 0 ? HOST_OK : strcmp(tag, "back") == 0 ? HOST_BACK : strcmp(tag, "ended") == 0 ? HOST_ENDED : HOST_ERROR;
+        }
+        if (eof) {
+            forward(host.out, "stdout");
+            forward(host.err, "stderr");
+            close_host();
+            return HOST_GONE;
+        }
+        int ready = poll(fds, 3, wait ? -1 : 0);
+        if (ready == 0) return HOST_NONE;
+        if (ready < 0) {
+            eof = errno != EINTR;
+            continue;
+        }
         if (fds[0].revents && !forward(fds[0].fd, "stdout")) fds[0].fd = -1;
         if (fds[1].revents && !forward(fds[1].fd, "stderr")) fds[1].fd = -1;
         if (fds[2].revents) {
             char buf[4096];
             ssize_t n;
-            while ((n = read(host.answers, buf, sizeof buf)) > 0) sb_append_buf(&answer, buf, (size_t)n);
-            alive = n != 0;
-            char *newline = answer.count > 0 ? memchr(answer.items, '\n', answer.count) : NULL;
-            if (newline && header_end == 0 && sscanf(answer.items, "%31s %zu", tag, &length) == 2)
-                header_end = (size_t)(newline - answer.items) + 1;
-            answered = header_end > 0 && answer.count >= header_end + length;
+            while ((n = read(host.answers, buf, sizeof buf)) > 0) sb_append_buf(&answers, buf, (size_t)n);
+            eof = n == 0;
+            sb_append_null(&answers); // for sscanf
+            answers.count--;
         }
     }
-    // The host flushed its output before answering or dying, so the rest is waiting in the pipes.
-    forward(host.out, "stdout");
-    forward(host.err, "stderr");
-    sb_append_null(&answer); // for sscanf
-
-    bool ok;
-    int code = 0;
-    if (answered) {
-        *loaded = strcmp(tag, "ok") == 0; // "error": the library did not load, the previous one is still current
-        if (*loaded) sscanf(answer.items + header_end, "%lf %lf %d", load_ms, run_ms, &code);
-        else         sb_append_buf(error, answer.items + header_end, length);
-        ok = *loaded && code == 0;
-        if (*loaded && !ok) sb_appendf(error, "cell exited with exit code %d", code);
-    } else {
-        waitpid(host.pid, &status, 0);
-        close_host();
-        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0; // exit(0) in a cell
-        if (WIFSIGNALED(status))
-            sb_appendf(error, "cell was terminated by signal %d (%s)", WTERMSIG(status), strsignal(WTERMSIG(status)));
-        else if (!ok)
-            sb_appendf(error, "cell exited with exit code %d", WEXITSTATUS(status));
-    }
-    sb_free(answer);
-    return ok;
 }
 #endif
 
@@ -393,12 +378,31 @@ static void clear_globals(Globals *globals)
     globals->count = 0;
 }
 
+static void free_globals(Globals *globals)
+{
+    clear_globals(globals);
+    free(globals->items);
+    *globals = (Globals){0};
+}
+
+// The host keeps count checkpoints: as many saved workspaces stay, the newest.
+static void keep_saved(size_t count)
+{
+    while (saved.count > count) {
+        free_globals(&saved.items[0].workspace);
+        free_globals(&saved.items[0].resets);
+        free(saved.items[0].label);
+        memmove(saved.items, saved.items + 1, --saved.count * sizeof(Saved));
+    }
+}
+
 // The host died, and the values of the globals with it.
 static void forget_workspace(void)
 {
     if (workspace.count > 0) send_text("stderr", "(the host process ended: globals start again from their initializers)\n");
     clear_globals(&workspace);
     clear_globals(&resets);
+    keep_saved(0);
 }
 
 #ifdef __linux__
@@ -482,15 +486,160 @@ static void reset_globals_of(const char *id)
 }
 #endif
 
+#ifndef _WIN32
+// Names a statement cell in messages: its first line of code, e.g. `counter++;`.
+static char *cell_label(const char *code)
+{
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (rest.count > 0) { // the first line that is neither blank nor magic
+        line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (line.count > 0 && !sv_starts_with(line, sv_from_cstr("//%"))) break;
+        line.count = 0;
+    }
+    String_Builder label = {0};
+    sb_appendf(&label, "`%.*s%s`", line.count > 40 ? 40 : (int)line.count, line.data, line.count > 40 ? "..." : "");
+    sb_append_null(&label);
+    return label.items;
+}
+
+// The host's newest checkpoint took over: the workspace is again the one saved before the cell it ran.
+// Returns that cell's label.
+static char *restore_saved(void)
+{
+    free_globals(&workspace);
+    free_globals(&resets);
+    Saved s = saved.items[--saved.count];
+    workspace = s.workspace;
+    resets = s.resets;
+    return s.label;
+}
+
+// True when a host is waiting for a command. Handles first what it said since the last one: its process
+// ended between cells, and a checkpoint took over (or none could).
+static bool host_ready(void)
+{
+    String_Builder payload = {0};
+    Answer a;
+    while (host.answers >= 0 && (a = host_answer(false, &payload)) != HOST_NONE) {
+        if (a == HOST_BACK && saved.count > 0) {
+            char *label = restore_saved();
+            send_text("stderr", temp_sprintf("(the host process ended between cells: the workspace is back to before %s)\n", label));
+            free(label);
+        } else {
+            forget_workspace();
+        }
+    }
+    while (waitpid(-1, NULL, WNOHANG) > 0) {} // dropped checkpoints, which come to us (see main())
+    sb_free(payload);
+    return host.answers >= 0;
+}
+
+// "signal 11" -> "cell was terminated by SIGSEGV (Segmentation fault)", "exit 3" -> "cell called exit(3)"
+static void describe_end(const char *how, String_Builder *error)
+{
+    static const char *names[32] = { [SIGABRT] = "SIGABRT", [SIGBUS] = "SIGBUS", [SIGFPE] = "SIGFPE", [SIGILL] = "SIGILL",
+                                     [SIGINT] = "SIGINT", [SIGKILL] = "SIGKILL", [SIGSEGV] = "SIGSEGV", [SIGTERM] = "SIGTERM" };
+    int code;
+    if (sscanf(how, "signal %d", &code) == 1)
+        sb_appendf(error, "cell was terminated by %s (%s)", code > 0 && code < 32 && names[code] ? names[code] : temp_sprintf("signal %d", code),
+                   strsignal(code));
+    else if (sscanf(how, "exit %d", &code) == 1)
+        sb_appendf(error, "cell called exit(%d)", code);
+    else
+        sb_append_cstr(error, "the host process ended");
+}
+
+// Runs function from library in the host, sending its output while it runs. Globals carry over from the
+// workspace; once the cell has run, the workspace before it is saved for the host's new checkpoint. On
+// failure (an error, a crash, an interrupt, exit()), error says why. ms: load, fork and run times.
+static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
+{
+    static Globals next = {0};
+    if (!host_ready()) {
+        forget_workspace();
+        if (!start_host()) {
+            sb_appendf(error, "could not start the host process: %s", strerror(errno));
+            return false;
+        }
+    }
+    String_Builder command = {0}, payload = {0};
+    sb_appendf(&command, "%s\n%s\n", library, function);
+#ifdef __linux__
+    read_globals(library, &next);
+    plan_copies(&next, &command);
+#endif
+    sb_append_null(&command);
+    send_command("run", command.items);
+
+    Answer a = host_answer(true, &payload);
+    int result = 0, checkpoints = 0;
+    if (a == HOST_OK) {
+        sscanf(payload.items, "%lf %lf %lf %d %d", &ms[0], &ms[1], &ms[2], &result, &checkpoints);
+        Saved before = { workspace, resets, cell_label(code) };
+        da_append(&saved, before);
+        keep_saved((size_t)checkpoints);
+        workspace = next;
+        next = (Globals){0};
+        resets = (Globals){0};
+        if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
+    } else if (a == HOST_ERROR) {
+        sb_append_cstr(error, payload.items); // the library did not load
+    } else {
+        describe_end(a == HOST_GONE ? "" : payload.items, error); // GONE: no process was left to say how
+        if (a == HOST_BACK) {
+            sb_append_cstr(error, "; the workspace is as it was before the cell");
+        } else {
+            while (host.answers >= 0) host_answer(true, &command); // after "ended", the end of the pipe
+            forget_workspace();
+        }
+    }
+    sb_free(command);
+    sb_free(payload);
+    return a == HOST_OK && result == 0;
+}
+
+// "//%undo": the host's newest checkpoint takes over, so the workspace is as before the last statement cell.
+static bool undo(const char *code, String_Builder *error)
+{
+    String_Builder payload = {0};
+    bool ok = false;
+    if (!sv_eq(sv_trim(sv_from_cstr(code)), sv_from_cstr("//%undo"))) {
+        sb_append_cstr(error, "//%undo must be alone in its cell");
+    } else if (!host_ready() || saved.count == 0) {
+        sb_append_cstr(error, "nothing to undo");
+    } else {
+        send_command("undo", "");
+        Answer a = host_answer(true, &payload);
+        if ((ok = a == HOST_BACK)) {
+            char *label = restore_saved();
+            send_text("stdout", temp_sprintf("undo: back to before %s (%zu more possible)\n", label, saved.count));
+            free(label);
+        } else {
+            sb_append_cstr(error, a == HOST_ERROR ? payload.items : "the host process ended");
+        }
+    }
+    sb_free(payload);
+    return ok;
+}
+#endif
+
 static void run_cell(const char *id, const char *code)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
     String_Builder log = {0}, error = {0};
-    double start = now_ms(), build_ms = 0, load_ms = -1, run_ms = -1; // -1: did not happen
+    double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
     bool ok;
 
-    bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, &log);
-    if (file_scope && !has_main(code)) { // a definition
+    bool undoing = has_magic(code, "//%undo");
+    bool file_scope = !undoing && write_source(src, id, code, NULL) && compile(src, NULL, CHECK, &log);
+    if (undoing) {
+#ifdef _WIN32
+        ok = false;
+        sb_append_cstr(&error, "//%undo needs the host process, which Windows does not have yet");
+#else
+        ok = undo(code, &error);
+#endif
+    } else if (file_scope && !has_main(code)) { // a definition
         bool again = find_def(id) != NULL;
         set_def(id, code);
 #ifdef __linux__
@@ -521,29 +670,11 @@ static void run_cell(const char *id, const char *code)
             remove_def(id);
 #ifndef _WIN32
             if (in_host) {
-                static Globals next = {0};
-                String_Builder copies = {0};
-                if (!host_alive()) forget_workspace();
-#  ifdef __linux__
-                read_globals(out, &next);
-                plan_copies(&next, &copies);
-#  endif
-                sb_append_null(&copies);
-                bool loaded;
-                ok = host_run(out, function, copies.items, &load_ms, &run_ms, &loaded, &error);
-                if (loaded) { // the values now live in the new library
-                    Globals swap = workspace;
-                    workspace = next;
-                    next = swap;
-                    clear_globals(&resets);
-                } else if (!host_alive()) {
-                    forget_workspace();
-                }
-                sb_free(copies);
+                ok = host_run(out, function, code, ms, &error);
                 delete_file(out);
             } else
 #endif
-            ok = run_program(out, &run_ms, &error);
+            ok = run_program(out, &ms[2], &error);
         } else {
             if (log.count == 0) sb_append_cstr(&log, "Could not run the C compiler. Is it on PATH? (set CC in kernel.json's env to pick one)");
             sb_append_buf(&error, log.items, log.count);
@@ -553,8 +684,9 @@ static void run_cell(const char *id, const char *code)
     if (has_magic(code, "//%time")) {
         String_Builder line = {0};
         sb_appendf(&line, "time: build %.1f ms", build_ms);
-        if (load_ms >= 0) sb_appendf(&line, ", load %.1f ms", load_ms);
-        if (run_ms >= 0) sb_appendf(&line, ", run %.1f ms", run_ms);
+        const char *steps[3] = { "load", "fork", "run" };
+        for (int i = 0; i < 3; i++)
+            if (ms[i] >= 0) sb_appendf(&line, ", %s %.1f ms", steps[i], ms[i]);
         sb_append_cstr(&line, "\n");
         send_frame("stdout", line.items, line.count);
         sb_free(line);
@@ -588,6 +720,9 @@ int main(int argc, char **argv)
     sa.sa_handler = on_interrupt;
     sa.sa_flags = SA_RESTART;
     sigaction(SIGINT, &sa, NULL);
+#  ifdef __linux__
+    prctl(PR_SET_CHILD_SUBREAPER, 1); // the host's dropped checkpoints come to us to be reaped, not to init
+#  endif
 #endif
     nob_set_log_handler(log_failures); // collect errors for the notebook instead of printing every command
 
