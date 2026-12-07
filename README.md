@@ -48,9 +48,8 @@ set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
 * a cell that defines `main()` is a **whole program** and is just run,
 * any other cell is a **statement cell**: it becomes the body of a function, compiled together with all
   definitions into a shared library that a long-lived host process ([hjhost.c](hjhost.c)) loads and calls.
-  Its output reaches the notebook line by line while it runs. A crash, an interrupt or `exit()` ends the
-  host, and the next cell starts a new one. (On Windows statement cells still run as a program, and their
-  output arrives when they end.)
+  Its output reaches the notebook line by line while it runs. (On Windows statement cells still run as a
+  program, and their output arrives when they end.)
 
 On Linux, globals keep their values from one statement cell to the next: every statement cell gets a new
 library, and the host copies each global whose name and size are unchanged from the previous library into it.
@@ -58,9 +57,19 @@ Running a definition cell again resets the globals it defines to their initializ
 size changed starts again too; the kernel prints a line such as `reset: counter (definition re-run)` for
 each. A statement cell's local variables end with it, as in any C function. (On other systems globals start
 fresh in every statement cell.)
+
+Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
+checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
+checkpoint takes over, so the globals are as they were before the cell; the error names the signal, as in
+`cell was terminated by SIGSEGV (Segmentation fault); the workspace is as it was before the cell`.
+A cell containing only `//%undo` goes back to before the last statement cell; checkpoints are kept for the
+last three. A process with several threads cannot be forked safely, so while the host has more than one
+thread (say, a thread pool a cell started), cells run without checkpoints and the kernel says so; a crash
+then starts a new host, with globals from their initializers.
+
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
-A line `//%time` in a cell prints how long it took to build, load and run.
+A line `//%time` in a cell prints how long it took to build, load, fork and run.
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).

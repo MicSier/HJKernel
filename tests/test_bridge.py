@@ -132,9 +132,9 @@ def test_c():
             first = next(m["received"] for m in out if m["msg_type"] == "stream")
             assert out[-1]["received"] - first > 1.5, "the first line arrived only when the cell ended"
 
-            # a crash kills only the host; its output so far is kept, and the next cell gets a new host
+            # a crash ends only the process that ran the cell; its output so far is kept
             reply, out = run('puts("before"); int *p = 0; *p = 1;', "crash")
-            assert reply["status"] == "error" and "signal 11" in reply["evalue"] and streams(out) == "before\n"
+            assert reply["status"] == "error" and "SIGSEGV" in reply["evalue"] and streams(out) == "before\n"
             assert streams(run('printf("%d\\n", square(2));', "print")[1]) == "8\n"
 
             # a call to a function that does not exist fails at build time, as for a program
@@ -143,7 +143,7 @@ def test_c():
 
             # "//%time" prints build, load and run times after the cell's output
             reply, out = run('//%time\nputs("timed");', "timed")
-            assert re.fullmatch(r"timed\ntime: build [0-9.]+ ms, load [0-9.]+ ms, run [0-9.]+ ms\n", streams(out))
+            assert re.fullmatch(r"timed\ntime: build [0-9.]+ ms, load [0-9.]+ ms, fork [0-9.]+ ms, run [0-9.]+ ms\n", streams(out))
             reply, out = run("//%time\nint timed_definition;", "timed-def")
             assert re.fullmatch(r"time: build [0-9.]+ ms\n", streams(out))
 
@@ -171,6 +171,45 @@ def test_c():
             run('message = "set in an earlier cell";', "set-message")
             assert streams(run("puts(message);", "use-message")[1]) == "set in an earlier cell\n"
 
+            # the host keeps checkpoints: a crash or exit() rolls the globals back to before the cell
+            def count():
+                return streams(run('counter++; printf("%d\\n", counter);', "count")[1])
+
+            run("#include <stdlib.h>\nint counter = 0;", "counter")
+            assert [count(), count()] == ["1\n", "2\n"]
+            reply, out = run("counter = 100; int *p = 0; *p = 1;", "crash")
+            assert "SIGSEGV" in reply["evalue"] and "as it was before the cell" in reply["evalue"]
+            reply, out = run("counter = 100; exit(3);", "exit")
+            assert "exit(3)" in reply["evalue"] and "as it was before the cell" in reply["evalue"]
+            assert count() == "3\n"
+
+            # an interrupt between cells does no harm
+            os.killpg(proc.pid, signal.SIGINT)
+            time.sleep(0.5)
+            assert count() == "4\n"
+
+            # "//%undo" goes back to before the last statement cell, three times at most
+            assert [count(), count()] == ["5\n", "6\n"]
+            for left in (2, 1, 0):
+                reply, out = run("//%undo", "undo")
+                assert reply["status"] == "ok", reply
+                assert streams(out) == 'undo: back to before `counter++; printf("%d\\n", counter);` (' + str(left) + ' more possible)\n'
+            reply, out = run("//%undo", "undo")
+            assert reply["status"] == "error" and "nothing to undo" in reply["evalue"]
+            assert count() == "4\n"
+            assert run("//%undo\nputs(\"x\");", "undo-more")[0]["evalue"] == "//%undo must be alone in its cell"
+
+            # a host with more than one thread cannot fork safely: it runs cells without checkpoints and says so
+            run("#include <pthread.h>\n#include <unistd.h>\nstatic void *sleeper(void *arg) { for (;;) pause(); return arg; }",
+                "sleeper")
+            assert run("pthread_t t; pthread_create(&t, 0, sleeper, 0);", "thread")[0]["status"] == "ok"
+            reply, out = run('counter++; printf("%d\\n", counter);', "count")
+            assert streams(out) == "5\n" and "the host has 2 threads" in streams(out, "stderr")
+            assert "nothing to undo" in run("//%undo", "undo")[0]["evalue"]
+            reply, out = run("int *p = 0; *p = 1;", "crash")
+            assert "SIGSEGV" in reply["evalue"] and "globals start again" in streams(out, "stderr")
+            assert count() == "1\n"
+
         assert kc.hb_channel.is_beating()
 
         if os.name != "nt":  # on Windows an interrupt restarts the kernel instead
@@ -184,10 +223,12 @@ def test_c():
                 os.killpg(proc.pid, signal.SIGINT)
 
             for interrupt in (interrupt_message, interrupt_signal):
-                reply, out = execute(kc, "while (1) {}", {"cellId": "loop"}, meanwhile=interrupt)
-                assert reply["status"] == "error" and "signal 2" in reply["evalue"]
-                # only the program died: the kernel and its definitions are still there
+                reply, out = execute(kc, "counter = 100; while (1) {}", {"cellId": "loop"}, meanwhile=interrupt)
+                assert reply["status"] == "error" and "SIGINT" in reply["evalue"]
+                # only the cell died: the kernel and its definitions are still there, and the globals as before
                 assert streams(run('printf("%d\\n", square(2));', "print")[1]) == "8\n"
+                if sys.platform.startswith("linux"):
+                    assert streams(run('printf("%d\\n", counter);', "print-counter")[1]) == "1\n"
 
         kc.control_channel.send(kc.session.msg("shutdown_request", {"restart": False}))
         assert kc.control_channel.get_msg(timeout=10)["msg_type"] == "shutdown_reply"
