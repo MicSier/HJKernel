@@ -7,12 +7,21 @@
 //
 // Commands and answers are frames as in the README, "<tag> <length>\n<payload>":
 //
-//   run "<library path>\n<function>"   ->   ok "<load ms> <run ms>"   or   error "<message>"
+//   run "<library path>\n<function>\n<copies>"   ->   ok "<load ms> <run ms> <result>"   or   error "<message>"
 //
-// The function has the type int f(void); a result other than 0 is reported like a program's exit code.
+// The function has the type int f(void); ckernel reports a result other than 0 like a program's exit
+// code. Each line of copies, "<from> <to> <size>" in hex, copies a global from the library loaded
+// before (at offset from) into the new one (at offset to) before the function runs: that is how
+// globals keep their values from cell to cell. Libraries are never unloaded, so pointers into an older
+// one's code or data stay valid. "error" means the library did not load and the previous one stays.
+//
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. When a cell
 // crashes, is interrupted or calls exit(), the host dies with it and ckernel starts a new one.
+#define _GNU_SOURCE // dlinfo
 #include <dlfcn.h>
+#ifdef __linux__
+#  include <link.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +31,8 @@
 
 #define COMMANDS 3
 #define ANSWERS 4
+
+static char *current; // load address of the library loaded last, which holds the globals' values
 
 static double now_ms(void)
 {
@@ -43,12 +54,13 @@ static void answer(const char *tag, const char *fmt, ...)
 
 static void run(char *payload)
 {
-    char *function = strchr(payload, '\n');
-    if (!function) {
+    char *function = strchr(payload, '\n'), *copies = function ? strchr(function + 1, '\n') : NULL;
+    if (!copies) {
         answer("error", "hjhost: malformed run command");
         return;
     }
     *function++ = '\0';
+    *copies++ = '\0';
 
     double start = now_ms();
     void *lib = dlopen(payload, RTLD_NOW | RTLD_LOCAL);
@@ -62,14 +74,25 @@ static void run(char *payload)
         dlclose(lib);
         return;
     }
+    char *base = NULL;
+#ifdef __linux__
+    struct link_map *map;
+    if (dlinfo(lib, RTLD_DI_LINKMAP, &map) == 0) base = (char *)map->l_addr;
+#endif
+    size_t from, to, size;
+    int n;
+    while (current && base && sscanf(copies, "%zx %zx %zx%n", &from, &to, &size, &n) == 3) {
+        memcpy(base + to, current + from, size);
+        copies += n;
+    }
+    current = base;
+
     double loaded = now_ms();
-    int code = cell();
+    int result = cell();
     double done = now_ms();
     fflush(stdout);
     fflush(stderr);
-    dlclose(lib);
-    if (code != 0) answer("error", "cell exited with exit code %d", code);
-    else           answer("ok", "%.3f %.3f", loaded - start, done - loaded);
+    answer("ok", "%.3f %.3f %d", loaded - start, done - loaded, result);
 }
 
 int main(void)

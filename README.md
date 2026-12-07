@@ -52,7 +52,12 @@ set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
   host, and the next cell starts a new one. (On Windows statement cells still run as a program, and their
   output arrives when they end.)
 
-Every statement cell gets a new library, so definitions persist between cells but variable values do not.
+On Linux, globals keep their values from one statement cell to the next: every statement cell gets a new
+library, and the host copies each global whose name and size are unchanged from the previous library into it.
+Running a definition cell again resets the globals it defines to their initializers, and a global whose
+size changed starts again too; the kernel prints a line such as `reset: counter (definition re-run)` for
+each. A statement cell's local variables end with it, as in any C function. (On other systems globals start
+fresh in every statement cell.)
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
 A line `//%time` in a cell prints how long it took to build, load and run.
