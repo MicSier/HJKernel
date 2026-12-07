@@ -7,6 +7,7 @@ and run a small notebook through tests/bench.py.
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -137,15 +138,75 @@ def test_c():
             assert reply["status"] == "error" and "SIGSEGV" in reply["evalue"] and streams(out) == "before\n"
             assert streams(run('printf("%d\\n", square(2));', "print")[1]) == "8\n"
 
-            # a call to a function that does not exist fails at build time, as for a program
+            # a call to a function that does not exist fails before the cell runs (at load time with TinyCC)
             reply, out = run("no_such_function();", "missing")
             assert reply["status"] == "error" and "no_such_function" in reply["evalue"]
 
             # "//%time" prints build, load and run times after the cell's output
             reply, out = run('//%time\nputs("timed");', "timed")
-            assert re.fullmatch(r"timed\ntime: build [0-9.]+ ms, load [0-9.]+ ms, fork [0-9.]+ ms, run [0-9.]+ ms\n", streams(out))
+            assert re.fullmatch(r"timed\ntime: build [0-9.]+ ms \(t?cc\), load [0-9.]+ ms, fork [0-9.]+ ms, run [0-9.]+ ms\n",
+                                streams(out))
             reply, out = run("//%time\nint timed_definition;", "timed-def")
-            assert re.fullmatch(r"time: build [0-9.]+ ms\n", streams(out))
+            assert re.fullmatch(r"time: build [0-9.]+ ms \(t?cc\)\n", streams(out))
+
+            # a statement that TinyCC would also take as an old-style declaration ("int call();") still runs
+            run("int calls;\nvoid call(void) { calls++; }", "call-def")
+            assert run("call();", "call")[0]["status"] == "ok"
+            assert streams(run('printf("%d\\n", calls);', "calls")[1]) == ("1\n" if sys.platform.startswith("linux") else "0\n")
+
+        if os.name != "nt" and shutil.which("tcc"):  # TinyCC builds the cells, and cc what TinyCC cannot
+            which = '#ifdef __TINYC__\nputs("tcc");\n#else\nputs("cc");\n#endif'
+            assert streams(run(which, "which")[1]) == "tcc\n"
+
+            # a statement cell that TinyCC rejects is built with cc, and says so
+            reply, out = run('#include <complex.h>\nprintf("%.0f\\n", cimag(2 * I));', "complex-statement")
+            assert reply["status"] == "ok" and streams(out) == "2\n"
+            assert re.fullmatch(r'note: built with cc: tcc reported ".*error.*"\n', streams(out, "stderr"))
+            assert streams(run(which, "which")[1]) == "tcc\n"
+
+            # while a definition needs cc, every cell builds with cc
+            reply, out = run("#include <complex.h>\ndouble complex unit = I;", "complex")
+            assert reply["status"] == "ok"
+            assert streams(out, "stderr").startswith("note: cells build with cc while this definition is in use: tcc reported")
+            assert streams(run(which, "which")[1]) == "cc\n"
+            reply, out = run('//%time\nprintf("%.0f\\n", cimag(unit));', "use-complex")
+            assert re.fullmatch(r"1\ntime: build [0-9.]+ ms \(cc\), load .*\n", streams(out))
+            run("int no_complex;", "complex")  # the definition is replaced
+            assert streams(run(which, "which")[1]) == "tcc\n"
+
+            # TinyCC's warnings about the cell itself show, and a definition's do not repeat in every cell
+            run("int no_value(void) { }", "no-value")
+            reply, out = run('printf("%d\\n", abs(-3));', "abs")
+            assert streams(out) == "3\n" and streams(out, "stderr") == "cell:1: warning: implicit declaration of function 'abs'\n"
+            assert streams(run('puts("quiet");', "quiet")[1], "stderr") == ""
+
+            # a definition that TinyCC cannot compile is named by its error at file scope
+            reply, out = run("#include <link.h>", "link")
+            assert "bits/link.h" not in streams(out, "stderr") and re.fullmatch(r'note: .*"link\.h:[0-9]+: error: .*"\n', streams(out, "stderr"))
+            run("int no_link;", "link")
+
+            # glibc 2.41 and later load a library only if it has a GNU_STACK program header, which TinyCC does not write
+            reply, out = run("""#include <elf.h>
+#include <string.h>
+struct dl_phdr_info { Elf64_Addr dlpi_addr; const char *dlpi_name; const Elf64_Phdr *dlpi_phdr; Elf64_Half dlpi_phnum; };
+int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data);
+static int count_cells(struct dl_phdr_info *info, size_t size, void *counts)
+{
+    int ok = 0;
+    for (int i = 0; strstr(info->dlpi_name, "/cell") && i < info->dlpi_phnum; i++)
+        ok |= info->dlpi_phdr[i].p_type == PT_GNU_STACK && !(info->dlpi_phdr[i].p_flags & PF_X);
+    ((int *)counts)[ok] += strstr(info->dlpi_name, "/cell") != 0;
+    return (int)(size * 0);
+}""", "phdr-def")
+            assert reply["status"] == "ok" and streams(out, "stderr") == ""
+            reply, out = run('int counts[2] = {0, 0}; dl_iterate_phdr(count_cells, counts); printf("%d %d\\n", counts[0], counts[1] > 0);', "phdr")
+            assert streams(out) == "0 1\n", "cell libraries without a GNU_STACK program header: " + streams(out)
+
+            # "//%cc:" chooses the compiler for the session
+            run("//%cc: cc", "choose")
+            assert streams(run(which, "which")[1]) == "cc\n"
+            run("//%cc: tcc", "choose")
+            assert streams(run(which, "which")[1]) == "tcc\n"
 
         if sys.platform.startswith("linux"):  # globals keep their values from one statement cell to the next
             assert run("int counter = 0;", "counter")[0]["status"] == "ok"

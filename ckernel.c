@@ -12,6 +12,10 @@
 // goes back to before the last one. (On Windows there is no host yet: the function is main() and the
 // cell runs as a program, so globals start fresh every time.)
 //
+// Cells build with TinyCC when it is on the PATH (or with $CC, or cc); a line "//%cc: <compiler>"
+// chooses another for the session. When TinyCC rejects a cell that cc accepts, cc builds it, and while a
+// definition needs cc, every cell builds with cc.
+//
 // Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
 // linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
 // A line "//%time" in a cell prints how long it took to build, load, fork and run.
@@ -41,13 +45,14 @@
 #  define EXE ""
 #endif
 
-typedef struct { char *id, *code; } Def;
+typedef struct { char *id, *code; bool needs_cc; } Def; // needs_cc: TinyCC rejected it, cc did not
 typedef struct { Def *items; size_t count, capacity; } Defs;
 typedef struct { char *name; size_t addr, size; } Global; // addr: where it is in its library
 typedef struct { Global *items; size_t count, capacity; } Globals;
 typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
 typedef struct { Saved *items; size_t count, capacity; } History;
 typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
+typedef enum { CELL_FAILED, CELL_DEFINITION, CELL_STATEMENT, CELL_PROGRAM } Built;
 
 static Defs defs = {0};
 static String_Builder source = {0};   // the program last written by write_source()
@@ -56,6 +61,9 @@ static String_Builder failures = {0}; // what nob reports about failed commands 
 static Globals workspace = {0};       // globals of the library loaded last in the host: where the values are
 static Globals resets = {0};          // names whose values the next library does not take over
 static History saved = {0};           // one per host checkpoint, the newest last: the workspace before a cell
+static char session_cc[256];          // the compiler chosen for the session (see main())
+static const char *build_cc;          // the compiler of the build in progress
+static String_Builder scope_log = {0}; // what it said when the cell did not compile at file scope
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -105,14 +113,15 @@ static Def *find_def(const char *id)
     return NULL;
 }
 
-static void set_def(const char *id, const char *code)
+static void set_def(const char *id, const char *code, bool needs_cc)
 {
     Def *d = find_def(id);
     if (d) {
         free(d->code);
         d->code = copy(code);
+        d->needs_cc = needs_cc;
     } else {
-        Def new_def = { copy(id), copy(code) };
+        Def new_def = { copy(id), copy(code), needs_cc };
         da_append(&defs, new_def);
     }
 }
@@ -197,6 +206,16 @@ static void append_flags(Cmd *cmd, const char *magic)
     }
 }
 
+#ifdef __linux__
+static bool add_gnu_stack(const char *path);
+#endif
+
+static bool is_tcc(const char *cc)
+{
+    const char *slash = strrchr(cc, '/');
+    return strcmp(slash ? slash + 1 : cc, "tcc") == 0;
+}
+
 // Checks src, or compiles it into target (an object file, a shared library or a program).
 // Compiler messages end up in log.
 static bool compile(const char *src, const char *target, Build kind, String_Builder *log)
@@ -209,15 +228,18 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     if (exe) cmd_append(&cmd, temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir));
     else     cmd_append(&cmd, "/Zs");
 #else
-    const char *cc = getenv("CC");
-    cmd_append(&cmd, cc ? cc : "cc", "-Werror=implicit-int", src);
+    bool tcc = is_tcc(build_cc);
+    cmd_append(&cmd, build_cc, "-Werror=implicit-int", src);
     append_flags(&cmd, "//%cflags:");
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
+    if (kind == LIBRARY && tcc) cmd_append(&cmd, "-g"); // else TinyCC keeps no symbol table for read_globals()
 #  ifdef __linux__
-    if (kind == LIBRARY) cmd_append(&cmd, "-Wl,--no-undefined"); // report a missing function now, not at load time
+    // Report a missing function now, not at load time (TinyCC has no such option).
+    if (kind == LIBRARY && !tcc) cmd_append(&cmd, "-Wl,--no-undefined");
 #  endif
-    if (kind == CHECK)       cmd_append(&cmd, "-fsyntax-only");
-    else if (kind == OBJECT) cmd_append(&cmd, "-c", "-o", exe);
+    if (kind == CHECK && tcc) cmd_append(&cmd, "-c", "-o", NULL_DEVICE); // TinyCC has no -fsyntax-only
+    else if (kind == CHECK)   cmd_append(&cmd, "-fsyntax-only");
+    else if (kind == OBJECT)  cmd_append(&cmd, "-c", "-o", exe);
     else                     cmd_append(&cmd, "-o", exe, "-lm");
 #endif
     if (kind == LIBRARY || kind == PROGRAM) append_flags(&cmd, "//%ldflags:");
@@ -225,6 +247,9 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     failures.count = 0;
     bool ok = cmd_run(&cmd, .stdout_path = out, .stderr_path = err);
     cmd_free(cmd);
+#ifdef __linux__
+    if (ok && kind == LIBRARY && tcc) ok = add_gnu_stack(target);
+#endif
     log->count = 0;
     read_entire_file(out, log);
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -450,6 +475,35 @@ static void read_globals(const char *path, Globals *out)
     sb_free(file);
 }
 
+// glibc 2.41 and later refuse to load a library without a GNU_STACK program header, which TinyCC does not
+// write. Appends a copy of the program headers with one added (stack not executable) to the file, and points
+// the ELF header at it: the loader reads program headers from anywhere in the file.
+static bool add_gnu_stack(const char *path)
+{
+    String_Builder file = {0};
+    Elf64_Ehdr eh;
+    bool ok = read_entire_file(path, &file) && file.count >= sizeof eh && memcmp(file.items, ELFMAG, SELFMAG) == 0;
+    if (ok) memcpy(&eh, file.items, sizeof eh);
+    size_t size = ok ? eh.e_phnum * sizeof(Elf64_Phdr) : 0;
+    ok = ok && file.items[EI_CLASS] == ELFCLASS64 && eh.e_phoff + size <= file.count;
+    Elf64_Phdr *ph = ok ? malloc(size + sizeof(Elf64_Phdr)) : NULL;
+    if (ph) memcpy(ph, file.items + eh.e_phoff, size);
+    bool has = false;
+    for (size_t i = 0; ph && i < eh.e_phnum; i++) has |= ph[i].p_type == PT_GNU_STACK;
+    if (ph && !has) {
+        ph[eh.e_phnum] = (Elf64_Phdr){ .p_type = PT_GNU_STACK, .p_flags = PF_R | PF_W, .p_align = 16 };
+        while (file.count % 8 != 0) da_append(&file, '\0');
+        eh.e_phoff = file.count;
+        eh.e_phnum++;
+        sb_append_buf(&file, (const char *)ph, size + sizeof(Elf64_Phdr));
+        memcpy(file.items, &eh, sizeof eh);
+        ok = write_entire_file(path, file.items, file.count);
+    }
+    free(ph);
+    sb_free(file);
+    return ok;
+}
+
 // The copies that carry the workspace over into the library about to be loaded: every global with the
 // same name and size that is not reset. Prints a line for each global that changed size.
 static void plan_copies(Globals *next, String_Builder *copies)
@@ -623,67 +677,150 @@ static bool undo(const char *code, String_Builder *error)
 }
 #endif
 
-static void run_cell(const char *id, const char *code)
+// A line "//%cc: <compiler>" chooses the compiler for the rest of the session.
+static void choose_compiler(const char *code)
+{
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%cc:");
+    while (rest.count > 0) {
+        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (!sv_starts_with(line, magic)) continue;
+        String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
+        snprintf(session_cc, sizeof session_cc, SV_Fmt, SV_Arg(name));
+    }
+}
+
+// True if a definition other than the one with this id needs cc.
+static bool defs_need_cc(const char *id)
+{
+    for (size_t i = 0; i < defs.count; i++)
+        if (defs.items[i].needs_cc && strcmp(defs.items[i].id, id) != 0) return true;
+    return false;
+}
+
+// The first line of a compiler log that reports an error, without the directories of its file name.
+static const char *first_error(const String_Builder *log)
+{
+    String_View rest = sb_to_sv(*log);
+    while (rest.count > 0) {
+        const char *line = temp_sv_to_cstr(sv_chop_by_delim(&rest, '\n')), *colon = strstr(line, ": "), *name = line;
+        if (!strstr(line, "error")) continue;
+        for (const char *p = line; colon && p < colon; p++)
+            if (*p == '/') name = p + 1;
+        return name;
+    }
+    return "an error";
+}
+
+// Keeps TinyCC's messages about the cell's own lines, which it names "<dir>/cell:<line>": the definitions'
+// warnings would repeat in every cell.
+static void keep_cell_messages(String_Builder *log)
+{
+    String_Builder kept = {0};
+    String_View rest = sb_to_sv(*log), folder = sv_from_cstr(temp_sprintf("%s/", dir));
+    while (rest.count > 0) {
+        String_View line = sv_chop_by_delim(&rest, '\n');
+        if (sv_starts_with(line, folder)) line = sv_from_parts(line.data + folder.count, line.count - folder.count);
+        if (sv_starts_with(line, sv_from_cstr("cell:"))) sb_appendf(&kept, SV_Fmt "\n", SV_Arg(line));
+    }
+    sb_free(*log);
+    *log = kept;
+}
+
+// Checks whether the cell is a definition; if not, builds it with build_cc into lib (a statement cell)
+// or exe (a whole program). Compiler messages end up in log.
+static Built build(const char *id, const char *code, const char *lib, const char *exe, String_Builder *log)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
+    bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
+    if (!file_scope) {
+        scope_log.count = 0;
+        sb_append_buf(&scope_log, log->items, log->count);
+    }
+    if (file_scope && is_tcc(build_cc)) { // TinyCC takes "f();" or "x = 1;" here too, as old-style declarations
+        const char *tcc = build_cc;
+        build_cc = "cc";
+        file_scope = compile(src, NULL, CHECK, log);
+        build_cc = tcc;
+    }
+    if (file_scope && !has_main(code)) return CELL_DEFINITION;
+#ifdef _WIN32
+    bool in_host = false; // no host yet: statement cells are programs too
+#else
+    bool in_host = !file_scope;
+#endif
+    if (!file_scope) write_source(src, id, code, in_host ? "hj_cell" : "main");
+    if (!compile(src, in_host ? lib : exe, in_host ? LIBRARY : PROGRAM, log)) return CELL_FAILED;
+    return in_host ? CELL_STATEMENT : CELL_PROGRAM;
+}
+
+static void run_cell(const char *id, const char *code)
+{
     String_Builder log = {0}, error = {0};
     double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
-    bool ok;
+    bool ok, retried = false, fell_back = false;
+    const char *built_with = NULL;
+    choose_compiler(code);
 
-    bool undoing = has_magic(code, "//%undo");
-    bool file_scope = !undoing && write_source(src, id, code, NULL) && compile(src, NULL, CHECK, &log);
-    if (undoing) {
+    if (has_magic(code, "//%undo")) {
 #ifdef _WIN32
         ok = false;
         sb_append_cstr(&error, "//%undo needs the host process, which Windows does not have yet");
 #else
         ok = undo(code, &error);
 #endif
-    } else if (file_scope && !has_main(code)) { // a definition
-        bool again = find_def(id) != NULL;
-        set_def(id, code);
-#ifdef __linux__
-        if (again && workspace.count > 0) reset_globals_of(id);
-#else
-        (void)again;
-#endif
-        build_ms = now_ms() - start;
-        if (log.count > 0) send_frame("stderr", log.items, log.count); // warnings
-        ok = true;
-    } else {                             // a whole program, or a statement cell
-#ifdef _WIN32
-        bool in_host = false;
-        const char *function = "main", *out = temp_sprintf("%s/cell" EXE, dir);
-#else
-        bool in_host = !file_scope;
+    } else {
         // The function's name shows in compiler messages, so it is the same in every library; the file
         // names differ, so that loading one never finds an older library still in memory.
         static size_t libraries = 0;
-        const char *function = in_host ? "hj_cell" : "main";
-        const char *out = in_host ? temp_sprintf("%s/cell%zu.so", dir, ++libraries) : temp_sprintf("%s/cell" EXE, dir);
-#endif
-        if (!file_scope) write_source(src, id, code, function);
-        ok = compile(src, out, in_host ? LIBRARY : PROGRAM, &log);
+        const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
+        build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
+        Built built = build(id, code, lib, exe, &log);
+        if (built == CELL_FAILED && is_tcc(build_cc)) { // TinyCC lacks parts of C, complex numbers for one
+            const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
+            retried = true;
+            build_cc = "cc";
+            built = build(id, code, lib, exe, &log);
+            fell_back = built != CELL_FAILED;
+            const char *reason = built == CELL_DEFINITION ? at_file_scope : as_statement;
+            if (built == CELL_DEFINITION)
+                send_text("stderr", temp_sprintf("note: cells build with cc while this definition is in use: tcc reported \"%s\"\n", reason));
+            else if (fell_back)
+                send_text("stderr", temp_sprintf("note: built with cc: tcc reported \"%s\"\n", reason));
+        }
+        built_with = build_cc;
         build_ms = now_ms() - start;
-        if (ok) {
-            if (log.count > 0) send_frame("stderr", log.items, log.count);
+        if (built != CELL_FAILED && built != CELL_DEFINITION && is_tcc(build_cc)) keep_cell_messages(&log);
+        ok = built != CELL_FAILED;
+        if (!ok) {
+            if (log.count == 0) sb_appendf(&log, "Could not run the C compiler %s. Is it on PATH? (a line //%%cc: <compiler> picks another)", build_cc);
+            sb_append_buf(&error, log.items, log.count);
+        } else if (log.count > 0) {
+            send_frame("stderr", log.items, log.count); // warnings
+        }
+        if (built == CELL_DEFINITION) {
+            bool again = find_def(id) != NULL;
+            set_def(id, code, fell_back);
+#ifdef __linux__
+            if (again && workspace.count > 0) reset_globals_of(id);
+#else
+            (void)again;
+#endif
+        } else if (ok) {
             remove_def(id);
 #ifndef _WIN32
-            if (in_host) {
-                ok = host_run(out, function, code, ms, &error);
-                delete_file(out);
+            if (built == CELL_STATEMENT) {
+                ok = host_run(lib, "hj_cell", code, ms, &error);
+                delete_file(lib);
             } else
 #endif
-            ok = run_program(out, &ms[2], &error);
-        } else {
-            if (log.count == 0) sb_append_cstr(&log, "Could not run the C compiler. Is it on PATH? (set CC in kernel.json's env to pick one)");
-            sb_append_buf(&error, log.items, log.count);
+            ok = run_program(exe, &ms[2], &error);
         }
     }
 
     if (has_magic(code, "//%time")) {
         String_Builder line = {0};
         sb_appendf(&line, "time: build %.1f ms", build_ms);
+        if (built_with) sb_appendf(&line, " (%s%s)", retried ? "tcc, then " : "", built_with);
         const char *steps[3] = { "load", "fork", "run" };
         for (int i = 0; i < 3; i++)
             if (ms[i] >= 0) sb_appendf(&line, ", %s %.1f ms", steps[i], ms[i]);
@@ -699,6 +836,17 @@ static void run_cell(const char *id, const char *code)
 }
 
 #ifndef _WIN32
+static bool on_path(const char *name)
+{
+    const char *path = getenv("PATH");
+    String_View rest = sv_from_cstr(path ? path : "");
+    while (rest.count > 0) {
+        String_View folder = sv_chop_by_delim(&rest, ':');
+        if (access(temp_sprintf(SV_Fmt "/%s", SV_Arg(folder), name), X_OK) == 0) return true;
+    }
+    return false;
+}
+
 // An interrupt sends SIGINT to the whole process group: only the running program should die.
 // A handler (unlike SIG_IGN) is reset to the default in the programs we start.
 static void on_interrupt(int sig) { (void)sig; }
@@ -725,6 +873,12 @@ int main(int argc, char **argv)
 #  endif
 #endif
     nob_set_log_handler(log_failures); // collect errors for the notebook instead of printing every command
+    const char *cc = getenv("CC"); // the compiler until a "//%cc:" line chooses another
+#ifdef _WIN32
+    snprintf(session_cc, sizeof session_cc, "%s", cc ? cc : "cc");
+#else
+    snprintf(session_cc, sizeof session_cc, "%s", cc ? cc : on_path("tcc") ? "tcc" : "cc");
+#endif
 
     const char *tmp = getenv("TMPDIR");
     if (!tmp) tmp = getenv("TEMP");

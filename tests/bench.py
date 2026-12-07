@@ -12,6 +12,7 @@ Exits with 1 when a cell fails or its output differs from the stored one.
 """
 import argparse
 import datetime
+import difflib
 import json
 import os
 import platform
@@ -94,6 +95,7 @@ def main():
     has_stored = any(c.outputs or c.get("execution_count") for c in code)
 
     starts, times, results = [], [[] for _ in code], ["same" if has_stored else "new" for _ in code]
+    seen = list(stored)  # per cell, the first output that differs from the stored one
     for run in range(args.runs):
         print(f"run {run + 1} of {args.runs}...", file=sys.stderr)
         start_ms, cells = run_once(path, kernel, args.timeout)
@@ -105,6 +107,8 @@ def main():
                 results[i] = "ERROR"
             elif has_stored and text != stored[i] and results[i] != "ERROR":
                 results[i] = "DIFFERS"
+            if text != stored[i] and seen[i] == stored[i]:
+                seen[i] = text
 
     totals = [sum(t[run] for t in times) for run in range(args.runs)]
     data = {
@@ -164,6 +168,11 @@ def main():
     print(f"\nwrote {os.path.abspath(out) if shown.startswith('..') else shown}")
 
     bad = sum(r in ("ERROR", "DIFFERS") for r in results)
+    for i, result in enumerate(results):
+        if result in ("ERROR", "DIFFERS"):
+            print(f"\nIn {i + 1}: stored output (-), this run's (+)")
+            diff = list(difflib.unified_diff(stored[i].splitlines(), seen[i].splitlines(), lineterm="", n=1))[2:]
+            print("\n".join(diff[:30] + (["..."] if len(diff) > 30 else [])))
     if bad:
         print(f"{bad} cell(s) failed or differ from the stored output")
     return 1 if bad else 0
