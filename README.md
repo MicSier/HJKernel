@@ -40,8 +40,11 @@ On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and br
 ## The C kernel
 
 [ckernel.c](ckernel.c) is a kernel for C, written in C with [nob.h](https://github.com/tsoding/nob.h).
-It needs a C compiler at run time (`cc` by default, `cl.exe` if the kernel itself was built with MSVC;
-set `CC` in the kernel spec's `env` to choose another). How it treats a cell:
+It needs a C compiler at run time: TinyCC (`tcc`) when it is on the PATH, otherwise `cc` (`cl.exe` if the
+kernel itself was built with MSVC). `CC` in the kernel spec's `env` replaces that default, and a line
+`//%cc: <compiler>` in a cell chooses the compiler for the rest of the session. When TinyCC rejects a cell
+that `cc` accepts (TinyCC has no complex numbers, for one), `cc` builds it and the cell says so; while a
+definition needs `cc`, every cell builds with `cc`. How the kernel treats a cell:
 
 * a cell that compiles at file scope (includes, types, functions, globals) is a **definition**;
   running the same cell again replaces it,
@@ -69,7 +72,7 @@ then starts a new host, with globals from their initializers.
 
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
-A line `//%time` in a cell prints how long it took to build, load, fork and run.
+A line `//%time` in a cell prints how long it took to build (and with which compiler), load, fork and run.
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).
