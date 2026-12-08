@@ -3,6 +3,7 @@
 //     cc -o nob nob.c      (MSVC: cl nob.c)
 //     ./nob                builds build/HJNKernel, build/ckernel and (not on Windows) build/hjhost
 //     ./nob install        ... and registers the C kernel with Jupyter
+//     ./nob test [ARGS]    ... and runs the tests with pytest, passing ARGS on (./nob test -k undo)
 //
 // nob rebuilds itself whenever this file changes.
 #define NOB_IMPLEMENTATION
@@ -76,6 +77,21 @@ static bool install_kernelspec(Cmd *cmd)
     return cmd_run(cmd);
 }
 
+// Runs tests/ with pytest in $PYTHON (default python3). -ra lists every test that did not pass, with the
+// reason for each skip; arguments after "test" go to pytest.
+static bool run_tests(Cmd *cmd, int argc, char **argv)
+{
+    const char *python = getenv("PYTHON");
+#ifdef _WIN32
+    if (!python) python = "python";
+#else
+    if (!python) python = "python3";
+#endif
+    cmd_append(cmd, python, "-m", "pytest", "tests", "-ra");
+    for (int i = 2; i < argc; i++) cmd_append(cmd, argv[i]);
+    return cmd_run(cmd);
+}
+
 int main(int argc, char **argv)
 {
     GO_REBUILD_URSELF(argc, argv);
@@ -86,5 +102,6 @@ int main(int argc, char **argv)
     if (!build_bridge(&cmd)) return 1;
     if (!build_ckernel(&cmd)) return 1;
     if (argc > 1 && strcmp(argv[1], "install") == 0 && !install_kernelspec(&cmd)) return 1;
+    if (argc > 1 && strcmp(argv[1], "test") == 0 && !run_tests(&cmd, argc, argv)) return 1;
     return 0;
 }

@@ -87,6 +87,7 @@ With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
 cc -o nob nob.c    # once; with MSVC: cl nob.c
 ./nob              # builds build/HJNKernel, build/ckernel and build/hjhost
 ./nob install      # ...and registers the C kernel with Jupyter
+./nob test         # ...and runs the tests (see Tests below)
 ```
 
 On Linux install the libraries first (e.g. `apt install libzmq3-dev cppzmq-dev`; for a full development
@@ -116,12 +117,24 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 ## Tests
 
 ```bash
-pip install jupyter_client nbclient
-python tests/test_bridge.py            # or: python tests/test_bridge.py path/to/HJNKernel
+pip install jupyter_client nbclient pytest
+./nob test                 # builds, then runs every test
+./nob test -k undo         # arguments after "test" go to pytest: here only the tests named *undo*
 ```
 
-The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter does.
-CI runs them on every pull request.
+The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter
+does, one kernel per test. They are grouped by subject: [test_protocol.py](tests/test_protocol.py)
+(Jupyter messages), [test_cells.py](tests/test_cells.py) (kinds of cells and magics),
+[test_host.py](tests/test_host.py) (live output, globals, rollback, `//%undo`, interrupts),
+[test_compilers.py](tests/test_compilers.py) (TinyCC and its fallback to `cc`) and
+[test_notebooks.py](tests/test_notebooks.py) (`tests/bench.py` and RG's notebook), with shared fixtures
+in [conftest.py](tests/conftest.py). Tests that build cells run once with `tcc` and once with `cc`.
+
+A test that needs something missing is skipped, and the summary at the end gives the reason: `tcc` not on
+the PATH, or no [RG](https://github.com/MicSier/RG) checkout next to this repository (`RG_DIR` names
+another). The RG test reads the notebook as committed in RG, so outputs saved while trying it in
+JupyterLab do not count. `PYTHON` chooses the Python that runs pytest, and `HJ_BUILD` a build directory
+other than `build/`. CI runs the tests on every pull request.
 
 `python tests/bench.py NOTEBOOK` runs a notebook through the installed kernel and times every cell; see
 [docs/arch.md](docs/arch.md#timing-a-notebook).

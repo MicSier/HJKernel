@@ -24,7 +24,7 @@ checkout's `build/` directory.
 Check the result:
 
 ```sh
-python tests/test_bridge.py   # ends with "ok"
+./nob test                    # ends with "N passed", and lists every skipped test with the reason
 tcc -v                        # TinyCC on the PATH
 pacman -Q tcc                 # Arch's tcc is a development snapshot, newer than the 0.9.27 release
 ```
@@ -36,7 +36,7 @@ source ~/.venvs/hj/bin/activate
 cd ~/src/HJKernel
 git fetch origin && git checkout <branch>
 ./nob && ./nob install          # rebuild and re-register the kernel
-python tests/test_bridge.py     # automated tests
+./nob test                      # automated tests; ./nob test -k undo runs only the undo tests
 jupyter lab                     # in open notebooks: Kernel > Restart Kernel
 ```
 

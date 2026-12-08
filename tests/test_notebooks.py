@@ -1,0 +1,80 @@
+"""Whole notebooks run headless through the kernel: tests/bench.py, and RG's notebook as committed in RG."""
+import json
+import os
+import subprocess
+import sys
+
+import nbformat
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RG = os.path.abspath(os.environ.get("RG_DIR", os.path.join(HERE, "..", "..", "RG")))
+
+
+@pytest.fixture
+def bench(kernel_spec, tmp_path):
+    """bench(notebook, *args, compiler=None) writes the notebook and runs tests/bench.py on it."""
+    def bench(nb, *args, compiler=None):
+        path = os.path.join(tmp_path, "notebook.ipynb")
+        nb.metadata["kernelspec"] = {"name": "hjtest", "display_name": "C (test)", "language": "c"}
+        nbformat.write(nb, path)
+        out = os.path.join(tmp_path, "bench.json")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), path, "-o", out, *args],
+                           env=kernel_spec(compiler), capture_output=True, text=True, timeout=600)
+        return r, out
+    return bench
+
+
+def small_notebook(stored="42\n"):
+    nb = nbformat.v4.new_notebook()
+    nb.cells = [nbformat.v4.new_code_cell("#include <stdio.h>", execution_count=1),
+                nbformat.v4.new_code_cell('printf("%d\\n", 6 * 7);', execution_count=2,
+                                          outputs=[nbformat.v4.new_output("stream", name="stdout", text=stored)])]
+    return nb
+
+
+def test_bench_times_every_cell(bench):
+    r, out = bench(small_notebook(), "-n", "2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    with open(out) as f:
+        data = json.load(f)
+    assert [c["result"] for c in data["cells"]] == ["same", "same"]
+    assert [len(c["ms"]) for c in data["cells"]] == [2, 2]
+    assert data["total_median_ms"] > 0
+
+
+def test_bench_compares_with_an_earlier_run(bench, tmp_path):
+    r, out = bench(small_notebook(), "-n", "1")
+    os.rename(out, os.path.join(tmp_path, "baseline.json"))
+    r, _ = bench(small_notebook(), "-n", "1", "--compare", os.path.join(tmp_path, "baseline.json"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "baseline" in r.stdout
+
+
+def test_bench_finds_an_output_that_differs(bench):
+    r, _ = bench(small_notebook(stored="41\n"), "-n", "1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "DIFFERS" in r.stdout
+
+
+def test_bench_finds_a_failing_cell(bench):
+    nb = small_notebook()
+    nb.cells[1].source = "printf(nope);"
+    r, _ = bench(nb, "-n", "1")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "ERROR" in r.stdout
+
+
+@pytest.mark.linux
+def test_rg_notebook_reproduces_its_outputs(bench, compiler):
+    """RG's notebook (github.com/MicSier/RG next to this repository, or at $RG_DIR) as committed, so that
+    outputs saved while trying it in JupyterLab do not count."""
+    if not os.path.isdir(RG):
+        pytest.skip(f"no RG checkout at {RG} (clone github.com/MicSier/RG there, or set RG_DIR)")
+    r = subprocess.run(["git", "-C", RG, "show", "HEAD:rsrg_ising.ipynb"], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip(f"no rsrg_ising.ipynb committed in {RG}: {r.stderr.strip()}")
+    nb = nbformat.reads(r.stdout, as_version=4)
+    nb.cells[1].source = nb.cells[1].source.replace("//%cflags: -I.", "//%cflags: -I" + RG)  # cymcalc.h
+    r, _ = bench(nb, "-n", "1", compiler=compiler)
+    assert r.returncode == 0, r.stdout + r.stderr  # every output as committed
