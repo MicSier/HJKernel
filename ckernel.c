@@ -23,6 +23,7 @@
 #include "nob.h"
 
 #include <ctype.h>
+#include <signal.h>
 
 #ifdef _WIN32
 #  include <fcntl.h>
@@ -64,6 +65,7 @@ static History saved = {0};           // one per host checkpoint, the newest las
 static char session_cc[256];          // the compiler chosen for the session (see main())
 static const char *build_cc;          // the compiler of the build in progress
 static String_Builder scope_log = {0}; // what it said when the cell did not compile at file scope
+static volatile sig_atomic_t interrupted; // an interrupt came during the cell (POSIX)
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -136,19 +138,47 @@ static void remove_def(const char *id)
     defs.count--;
 }
 
-// True if the code defines main(), i.e. the cell is a whole program.
+// True if the code defines main(), i.e. the cell is a whole program: the name main followed by "(", outside
+// comments, strings and character constants.
 static bool has_main(const char *code)
 {
-    for (const char *p = strstr(code, "main"); p; p = strstr(p + 1, "main")) {
-        if (p > code && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
-        const char *q = p + 4;
-        while (isspace((unsigned char)*q)) q++;
-        if (*q == '(') return true;
+    const char *p = code;
+    while (*p) {
+        if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n') p++;
+        } else if (p[0] == '/' && p[1] == '*') {
+            const char *end = strstr(p + 2, "*/");
+            p = end ? end + 2 : p + strlen(p);
+        } else if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            while (*p && *p != quote) p += p[0] == '\\' && p[1] ? 2 : 1;
+            if (*p) p++;
+        } else if (strncmp(p, "main", 4) == 0 && (p == code || !(isalnum((unsigned char)p[-1]) || p[-1] == '_'))) {
+            const char *q = p + 4;
+            while (isspace((unsigned char)*q)) q++;
+            if (*q == '(') return true;
+            p += 4;
+        } else {
+            p++;
+        }
     }
     return false;
 }
 
 static double now_ms(void) { return nob_nanos_since_unspecified_epoch() / 1e6; }
+
+// Deletes what the last cell left in the scratch directory (sources, logs, binaries), and with also_dir
+// the directory itself.
+static void clean_scratch(bool also_dir)
+{
+    File_Paths names = {0};
+    read_entire_dir(dir, &names);
+    for (size_t i = 0; i < names.count; i++)
+        if (strcmp(names.items[i], ".") != 0 && strcmp(names.items[i], "..") != 0)
+            delete_file(temp_sprintf("%s/%s", dir, names.items[i]));
+    da_free(names);
+    if (also_dir) delete_file(dir);
+}
 
 // All definitions in notebook order. The cell either takes the place of its previous definition
 // (or goes last), or, as a statement cell, drops it and becomes the body of int function(void).
@@ -630,9 +660,10 @@ static bool host_run(const char *library, const char *function, const char *code
     send_command("run", command.items);
 
     Answer a = host_answer(true, &payload);
-    int result = 0, checkpoints = 0;
+    int result = 0, checkpoints = 0, dropped = 0;
     if (a == HOST_OK) {
-        sscanf(payload.items, "%lf %lf %lf %d %d", &ms[0], &ms[1], &ms[2], &result, &checkpoints);
+        sscanf(payload.items, "%lf %lf %lf %d %d %d", &ms[0], &ms[1], &ms[2], &result, &checkpoints, &dropped);
+        if (dropped > 0) waitpid(dropped, NULL, 0); // a checkpoint the host ended, which came to us (see main())
         Saved before = { workspace, resets, cell_label(code) };
         da_append(&saved, before);
         keep_saved((size_t)checkpoints);
@@ -736,6 +767,7 @@ static Built build(const char *id, const char *code, const char *lib, const char
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
     bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
+    if (interrupted) return CELL_FAILED; // the compiler may have died of it: that says nothing about the cell
     if (!file_scope) {
         scope_log.count = 0;
         sb_append_buf(&scope_log, log->items, log->count);
@@ -745,6 +777,7 @@ static Built build(const char *id, const char *code, const char *lib, const char
         build_cc = "cc";
         file_scope = compile(src, NULL, CHECK, log);
         build_cc = tcc;
+        if (interrupted) return CELL_FAILED;
     }
     if (file_scope && !has_main(code)) return CELL_DEFINITION;
 #ifdef _WIN32
@@ -759,6 +792,7 @@ static Built build(const char *id, const char *code, const char *lib, const char
 
 static void run_cell(const char *id, const char *code)
 {
+    interrupted = 0;
     String_Builder log = {0}, error = {0};
     double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
     bool ok, retried = false, fell_back = false;
@@ -779,7 +813,7 @@ static void run_cell(const char *id, const char *code)
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
         Built built = build(id, code, lib, exe, &log);
-        if (built == CELL_FAILED && is_tcc(build_cc)) { // TinyCC lacks parts of C, complex numbers for one
+        if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) { // TinyCC lacks parts of C, complex numbers for one
             const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
             retried = true;
             build_cc = "cc";
@@ -794,14 +828,16 @@ static void run_cell(const char *id, const char *code)
         built_with = build_cc;
         build_ms = now_ms() - start;
         if (built != CELL_FAILED && built != CELL_DEFINITION && is_tcc(build_cc)) keep_cell_messages(&log);
-        ok = built != CELL_FAILED;
-        if (!ok) {
+        ok = built != CELL_FAILED && !interrupted;
+        if (interrupted) {
+            sb_append_cstr(&error, "the build was interrupted");
+        } else if (!ok) {
             if (log.count == 0) sb_appendf(&log, "Could not run the C compiler %s. Is it on PATH? (a line //%%cc: <compiler> picks another)", build_cc);
             sb_append_buf(&error, log.items, log.count);
         } else if (log.count > 0) {
             send_frame("stderr", log.items, log.count); // warnings
         }
-        if (built == CELL_DEFINITION) {
+        if (ok && built == CELL_DEFINITION) {
             bool again = find_def(id) != NULL;
             set_def(id, code, fell_back);
 #ifdef __linux__
@@ -832,6 +868,7 @@ static void run_cell(const char *id, const char *code)
         send_frame("stdout", line.items, line.count);
         sb_free(line);
     }
+    clean_scratch(false); // before answering, so that nothing is left once the notebook sees the cell end
     if (ok) send_text("ok", "");
     else    send_frame("error", error.items, error.count);
     sb_free(log);
@@ -853,7 +890,7 @@ static bool on_path(const char *name)
 
 // An interrupt sends SIGINT to the whole process group: only the running program should die.
 // A handler (unlike SIG_IGN) is reset to the default in the programs we start.
-static void on_interrupt(int sig) { (void)sig; }
+static void on_interrupt(int sig) { (void)sig; interrupted = 1; }
 #endif
 
 int main(int argc, char **argv)
@@ -906,5 +943,10 @@ int main(int argc, char **argv)
         free(cell_id);
         cell_id = NULL;
     }
+    // The bridge closed our stdin: Jupyter shuts the kernel down. The host ends when its commands end.
+#ifndef _WIN32
+    if (host.commands >= 0) close_host();
+#endif
+    clean_scratch(true);
     return 0;
 }

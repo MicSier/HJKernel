@@ -7,6 +7,7 @@
 #include "jp_exec.hpp"
 #include "jp_comm.hpp"
 #include "jp_history.hpp"
+#include "jp_complete.hpp"
 #include "kernel_process.hpp"
 #include <thread>
 
@@ -34,7 +35,7 @@ void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValu
             content.o["restart"] = json_bool(req.content["restart"].b);
             reply(control, req, "shutdown_reply", content, key);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            kernel.kill_all(); // on POSIX this includes us
+            kernel.stop(); // on POSIX this ends us too
             quit(0);
         }
         else if (msg_type == "kernel_info_request") {
@@ -118,6 +119,15 @@ int main(int argc, char* argv[]) {
         else if (msg_type == "comm_info_request") {
             handle_comm_info_request(shell, req, key);
         }
+        else if (msg_type == "complete_request") {
+            handle_complete_request(shell, req, key);
+        }
+        else if (msg_type == "inspect_request") {
+            handle_inspect_request(shell, req, key);
+        }
+        else if (msg_type == "is_complete_request") {
+            handle_is_complete_request(shell, req, key);
+        }
         else if (msg_type == "execute_request") {
             alive = handle_execute_request(shell, iopub, kernel, req, exec_counter, key);
         }
@@ -128,6 +138,9 @@ int main(int argc, char* argv[]) {
         send_status(iopub, req, "idle", key);
     }
 
-    // The kernel process died. Exit so that Jupyter restarts us (and with us, the kernel).
+    // The kernel process died. What it started (a host still running a cell) goes too, and we exit so that
+    // Jupyter restarts us, and with us the kernel.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let ZeroMQ deliver the last messages
+    kernel.kill_all(); // on POSIX this ends us too
     quit(1);
 }

@@ -1,7 +1,9 @@
 """Statement cells run in the host process: live output, globals carried between cells, checkpoints with
 rollback and //%undo, interrupts. Each test runs once with tcc and once with cc."""
 import os
+import stat
 import sys
+import time
 
 import pytest
 
@@ -77,10 +79,60 @@ def test_pointer_into_an_earlier_library_stays_valid(kernel):
     assert kernel.ok("puts(message);").stdout == "set in an earlier cell\n"
 
 
+KINDS = [  # a definition, a cell that changes the global, a cell that prints it, and what that prints
+    ("double", "double ratio = 0.5;", "ratio *= 3;", 'printf("%.2f\\n", ratio);', "1.50\n"),
+    ("struct", "struct point { int x, y; } here = { 1, 2 };", "here.y = 7;", 'printf("%d %d\\n", here.x, here.y);',
+     "1 7\n"),
+    ("char array", "#include <string.h>\nchar name[16] = \"start\";", 'strcpy(name, "changed");', "puts(name);",
+     "changed\n"),
+    ("static", "static int hidden = 1;", "hidden = 9;", 'printf("%d\\n", hidden);', "9\n"),
+    ("heap pointer", "int *heap;", "heap = malloc(4 * sizeof *heap); heap[3] = 42;", 'printf("%d\\n", heap[3]);', "42\n"),
+]
+
+
 @pytest.mark.linux
-@pytest.mark.parametrize("ending, says", [("int *p = 0; *p = 1;", "SIGSEGV"), ("exit(3);", "exit(3)")])
+@pytest.mark.parametrize("definition, change, show, shows", [k[1:] for k in KINDS], ids=[k[0] for k in KINDS])
+def test_kind_of_global_keeps_its_value(kernel, definition, change, show, shows):
+    kernel.ok("#include <stdio.h>\n#include <stdlib.h>", "includes")
+    kernel.ok(definition, "global")
+    kernel.ok(change)
+    assert kernel.ok(show).stdout == shows
+
+
+@pytest.mark.linux
+def test_function_pointer_keeps_the_version_it_was_taken_from(kernel):
+    kernel.ok("#include <stdio.h>\nint version(void) { return 1; }", "version")
+    kernel.ok("int (*saved)(void);", "saved")
+    kernel.ok("saved = version;")
+    kernel.ok("#include <stdio.h>\nint version(void) { return 2; }", "version")
+    assert kernel.ok('printf("%d %d\\n", saved(), version());').stdout == "1 2\n"
+
+
+@pytest.mark.linux
+def test_const_global_follows_its_definition(kernel):
+    """cc puts it in read-only memory, which is never copied into; TinyCC 0.9.27 puts it with the other
+    globals, so it is carried like them (until step 4.2 reads types from debug information)."""
+    kernel.ok("#include <stdio.h>\nconst int limits[3] = { 1, 2, 3 };", "limits")
+    show = 'printf("%d %d %d\\n", limits[0], limits[1], limits[2]);'
+    assert kernel.ok(show).stdout == "1 2 3\n"
+    kernel.ok("#include <stdio.h>\nconst int limits[3] = { 4, 5, 6 };", "limits")
+    assert kernel.ok(show).stdout == "4 5 6\n"
+
+
+ENDINGS = [  # how a cell ends the host, and what the error says
+    ("segfault", "int *p = 0; *p = 1;", "SIGSEGV"),
+    ("divide by zero", "volatile int zero = 0; counter = counter / zero;", "SIGFPE"),
+    ("abort", "abort();", "SIGABRT"),
+    ("stack overflow", "deep(0);", "SIGSEGV"),
+    ("exit", "exit(3);", "exit(3)"),
+]
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("ending, says", [e[1:] for e in ENDINGS], ids=[e[0] for e in ENDINGS])
 def test_cell_that_ends_the_host_rolls_back(kernel, ending, says):
     counter(kernel)
+    kernel.ok("int deep(int n) { volatile char pad[256]; pad[0] = (char)n; return deep(n + 1) + pad[0]; }", "deep")
     count(kernel)
     cell = kernel.fails("counter = 100; " + ending)
     assert says in cell.evalue
@@ -104,6 +156,20 @@ def test_undo_goes_back_three_cells(kernel):
         cell = kernel.ok("//%undo")
         assert cell.stdout == f"undo: back to before `{COUNT}` ({left} more possible)\n"
     assert "nothing to undo" in kernel.fails("//%undo").evalue
+    assert count(kernel) == "2\n"
+
+
+@pytest.mark.linux
+def test_undo_after_running_a_definition_again(kernel):
+    """Re-running a definition is not undone; undo goes back through the statement cells around it."""
+    counter(kernel)
+    assert [count(kernel), count(kernel)] == ["1\n", "2\n"]
+    kernel.ok(COUNTER, "counter")  # counter starts again from 0
+    assert count(kernel) == "1\n"
+    assert kernel.ok("//%undo").stdout.startswith("undo: back to before")  # to just after the reset
+    assert count(kernel) == "1\n"
+    kernel.ok("//%undo")
+    assert kernel.ok("//%undo").stdout.endswith("(1 more possible)\n")  # to before the second count
     assert count(kernel) == "2\n"
 
 
@@ -144,3 +210,36 @@ def test_interrupt_ends_only_the_running_cell(kernel, how):
     assert "SIGINT" in cell.evalue
     if sys.platform.startswith("linux"):  # and the globals as before the cell
         assert kernel.ok('printf("%d\\n", counter);').stdout == "1\n"
+
+
+def wait_for_file(path, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not os.path.exists(path):
+        assert time.monotonic() < deadline, f"{path} did not appear within {timeout} s"
+        time.sleep(0.01)
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("how", ["signal", "message"])
+def test_interrupt_during_the_build_stops_the_cell(start_c, tmp_path, how):
+    """The compiler is a script that, once HOLD exists, deletes it, says so and waits to be interrupted."""
+    compiler = os.path.join(tmp_path, "held-cc")
+    with open(compiler, "w") as f:
+        f.write('#!/bin/sh\nif [ -e "$HOLD" ]; then rm "$HOLD"; : > "$HOLD.held"; while :; do sleep 0.01; done; fi\n'
+                'exec cc "$@"\n')
+    os.chmod(compiler, stat.S_IRWXU)
+    hold = os.path.join(tmp_path, "hold")
+    k = start_c(CC=compiler, HOLD=hold)
+    counter(k)
+    count(k)
+    open(hold, "w").close()
+    cell = k.execute(COUNT, "count")
+    wait_for_file(hold + ".held")
+    if how == "signal":
+        k.interrupt()
+    else:
+        k.interrupt_request()
+    cell = k.finish(cell)
+    assert cell.status == "error", f"{cell!r} printed {cell.stdout!r}"
+    assert "interrupted" in cell.evalue
+    assert count(k) == "2\n"

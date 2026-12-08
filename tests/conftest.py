@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -25,10 +26,10 @@ CKERNEL = os.path.join(BUILD, "ckernel" + EXE)
 
 
 class Cell:
-    """One run of a cell: its execute_reply and its IOPub messages between busy and idle."""
+    """One run of a cell: its execute_reply and its IOPub messages between busy and idle (all: with them)."""
 
     def __init__(self, code, msg_id):
-        self.code, self.msg_id, self.messages, self.done, self.reply = code, msg_id, [], False, None
+        self.code, self.msg_id, self.messages, self.all, self.done, self.reply = code, msg_id, [], [], False, None
 
     def stream(self, name):
         return "".join(m["content"]["text"] for m in self.messages
@@ -46,26 +47,60 @@ class Cell:
         return f"<cell {code!r} {state}{error}>"
 
 
-class Kernel:
-    """The bridge running one kernel, and a client connected to it."""
+def group(pgid):
+    """The processes in a process group, as (pid, ppid, state, name) from Linux's /proc."""
+    found = []
+    for entry in os.listdir("/proc"):
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+        except (OSError, ValueError):
+            continue
+        fields = stat[stat.rindex(")") + 2:].split()  # the name, in brackets, may hold spaces
+        if entry.isdigit() and int(fields[2]) == pgid:
+            found.append((int(entry), int(fields[1]), fields[0], stat[stat.index("(") + 1:stat.rindex(")")]))
+    return found
 
-    def __init__(self, argv, env, folder):
+
+class Kernel:
+    """The bridge running one kernel, and a client connected to it. log: a file for the bridge's stderr."""
+
+    def __init__(self, argv, env, folder, log=None):
         self.name = os.path.basename(argv[-1]) + (f" with CC={env['CC']}" if env.get("CC") else "")
-        os.makedirs(folder)
+        self.tmp, self.pid = env["TMPDIR"], None
         conn_file, _ = write_connection_file(os.path.join(folder, "conn.json"), ip="127.0.0.1", key=b"secret")
         # Like Jupyter: the bridge leads its own process group, which receives interrupts.
-        self.proc = subprocess.Popen([BRIDGE, conn_file, *argv], env=env, start_new_session=True)
+        err = open(log, "w") if log else None
+        self.proc = subprocess.Popen([BRIDGE, conn_file, *argv], env=env, start_new_session=True, stderr=err)
+        if err:
+            err.close()
         self.kc = BlockingKernelClient(connection_file=conn_file)
         self.kc.load_connection_file()
         self.kc.start_channels()
-        self.kc.wait_for_ready(timeout=30)  # also waits until IOPub is subscribed
+        self.wait_until_ready()
+
+    def wait_until_ready(self, timeout=30):
+        """Like jupyter_client's wait_for_ready(), which waits 0.2 s each time IOPub missed a message, but with
+        short waits: IOPub drops what the bridge publishes before the subscription has reached it."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg_id = self.kc.kernel_info()
+            try:
+                while self.kc.get_shell_msg(timeout=max(0.01, deadline - time.monotonic()))["parent_header"].get("msg_id") != msg_id:
+                    pass
+                while self.kc.get_iopub_msg(timeout=0.02)["parent_header"].get("msg_id") != msg_id:
+                    pass
+                return
+            except queue.Empty:
+                pass
+        pytest.fail(f"the bridge ({self.name}) did not answer within {timeout} s")
 
     def __repr__(self):
         return f"<{self.name}>"
 
-    def execute(self, code, cell_id=None):
+    def execute(self, code, cell_id=None, silent=False, store_history=True):
         """Sends a cell and returns at once; wait_for() and finish() follow it."""
-        content = {"code": code, "silent": False, "store_history": True,
+        content = {"code": code, "silent": silent, "store_history": store_history,
                    "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}
         msg = self.kc.session.msg("execute_request", content, metadata={"cellId": cell_id} if cell_id else {})
         self.kc.shell_channel.send(msg)
@@ -75,20 +110,21 @@ class Kernel:
         m = self.kc.get_iopub_msg(timeout=timeout)
         if m["parent_header"].get("msg_id") != cell.msg_id:
             return
+        cell.all.append(m)
         if m["msg_type"] != "status":
             cell.messages.append(m)
         elif m["content"]["execution_state"] == "idle":
             cell.done = True
 
-    def wait_for(self, cell, text, timeout=10):
+    def wait_for(self, cell, text, stream="stdout", timeout=10):
         """Waits until the running cell has printed text."""
         deadline = time.monotonic() + timeout
-        while text not in cell.stdout:
-            assert not cell.done, f"{cell!r} ended without printing {text!r}; it printed {cell.stdout!r}"
+        while text not in cell.stream(stream):
+            assert not cell.done, f"{cell!r} ended without printing {text!r}; it printed {cell.stream(stream)!r}"
             try:
                 self._read(cell, max(0.01, deadline - time.monotonic()))
             except queue.Empty:
-                pytest.fail(f"{text!r} did not arrive within {timeout} s; {cell!r} printed {cell.stdout!r}")
+                pytest.fail(f"{text!r} did not arrive within {timeout} s; {cell!r} printed {cell.stream(stream)!r}")
 
     def finish(self, cell, timeout=60):
         """Waits until the cell has ended, and returns it."""
@@ -117,6 +153,24 @@ class Kernel:
         cell = self.run(code, cell_id)
         assert cell.status == "error", f"{cell!r} printed {cell.stdout!r}"
         return cell
+
+    def ckernel(self):
+        """The C kernel's process id (Linux)."""
+        if self.pid is None:
+            self.pid = next(p for p, parent, _, name in group(self.proc.pid) if parent == self.proc.pid and name == "ckernel")
+        return self.pid
+
+    def group(self):
+        """The processes of the bridge's group (Linux): the bridge, the kernel, the hosts, compilers..."""
+        return group(self.proc.pid)
+
+    def running(self):
+        """The processes of the bridge's group that have not ended."""
+        return [p for p in group(self.proc.pid) if p[2] != "Z"]
+
+    def scratch(self):
+        """The C kernel's scratch directory."""
+        return os.path.join(self.tmp, f"ckernel-{self.ckernel()}")
 
     def interrupt(self):
         """What Jupyter does with interrupt_mode "signal": SIGINT to the bridge's process group."""
@@ -163,17 +217,21 @@ def need(tool):
         pytest.skip(f"{tool} is not on the PATH")
 
 
+def new_kernel(folder, argv, log=None, **env):
+    """The bridge with a kernel. The kernel's scratch files go to folder, and CC is unset unless env sets it."""
+    full_env = dict(os.environ, TMPDIR=str(folder))
+    full_env.pop("CC", None)
+    full_env.update(env)
+    return Kernel(argv, full_env, tempfile.mkdtemp(prefix="kernel", dir=folder), log)
+
+
 @pytest.fixture
 def start(tmp_path):
-    """start(argv, **env) starts the bridge with a kernel; it ends with the test. The kernel's scratch
-    files go to the test's temporary directory, and CC is unset unless env sets it."""
+    """start(argv, log=None, **env) starts new_kernel(); it ends with the test."""
     kernels = []
 
-    def start(argv, **env):
-        full_env = dict(os.environ, TMPDIR=str(tmp_path))
-        full_env.pop("CC", None)
-        full_env.update(env)
-        kernels.append(Kernel(argv, full_env, os.path.join(tmp_path, f"kernel{len(kernels)}")))
+    def start(argv, log=None, **env):
+        kernels.append(new_kernel(tmp_path, argv, log, **env))
         return kernels[-1]
 
     yield start
@@ -182,8 +240,13 @@ def start(tmp_path):
 
 
 @pytest.fixture
-def echo(start):
-    return start([sys.executable, os.path.join(HERE, "echo_kernel.py")])
+def echo_argv():
+    return [sys.executable, os.path.join(HERE, "echo_kernel.py")]
+
+
+@pytest.fixture
+def echo(start, echo_argv):
+    return start(echo_argv)
 
 
 @pytest.fixture(params=["tcc", "cc"])
@@ -197,6 +260,21 @@ def compiler(request):
 def kernel(start, compiler):
     """The C kernel, building cells with the compiler of this run."""
     return start([CKERNEL], CC=compiler)
+
+
+@pytest.fixture(scope="module", params=["tcc", "cc"])
+def shared_kernel(request, tmp_path_factory):
+    """One C kernel per compiler for all tests of a module, for tests of a cell or two that leave nothing behind."""
+    need(request.param)
+    k = new_kernel(tmp_path_factory.mktemp("shared"), [CKERNEL], CC=request.param)
+    yield k
+    k.close()
+
+
+@pytest.fixture
+def start_c(start):
+    """start_c(**env) starts the C kernel with these environment variables."""
+    return lambda **env: start([CKERNEL], **env)
 
 
 @pytest.fixture

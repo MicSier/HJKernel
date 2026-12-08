@@ -17,6 +17,7 @@
 #else
 #include <csignal>
 #include <cstdio>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -66,6 +67,13 @@ struct KernelProcess {
     void interrupt() { kill_all(); }
     void kill_all() { TerminateJobObject(job, 1); }
 
+    // Closes the kernel's stdin and gives it two seconds to clean up and exit, then ends its process tree.
+    void stop() {
+        CloseHandle(in_w);
+        WaitForSingleObject(pi.hProcess, 2000);
+        kill_all();
+    }
+
     bool write_all(const char* p, size_t n) {
         DWORD done = 0;
         for (; n > 0; p += done, n -= done)
@@ -110,6 +118,13 @@ struct KernelProcess {
     // Jupyter starts us as the leader of a new process group, so the group is us and the kernel's tree.
     void interrupt() { kill(0, SIGINT); }
     void kill_all() { kill(0, SIGKILL); }
+
+    // Closes the kernel's stdin and gives it two seconds to clean up and exit, then ends the process group.
+    void stop() {
+        close(in_w);
+        for (int i = 0; i < 200 && waitpid(pid, NULL, WNOHANG) == 0; i++) usleep(10000);
+        kill_all();
+    }
 
     bool write_all(const char* p, size_t n) {
         for (ssize_t done = 0; n > 0; p += done, n -= done)

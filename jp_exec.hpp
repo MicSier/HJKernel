@@ -18,6 +18,38 @@ void send_stream(zmq::socket_t& iopub, const Message& req, const std::string& na
     publish(iopub, req, "stream", content, key);
 }
 
+// Jupyter's text is UTF-8, so every byte that does not start a well-formed character becomes U+FFFD, as with
+// Python's errors="replace". A character cut off at the end of the bytes waits in carry for the next frame of
+// its stream, since the kernel may split its output anywhere; last flushes carry.
+std::string valid_utf8(std::string& carry, const std::string& bytes, bool last) {
+    std::string in = carry + bytes, out;
+    carry.clear();
+    size_t i = 0;
+    while (i < in.size()) {
+        unsigned char c = (unsigned char)in[i];
+        size_t n = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        size_t j = 1; // bytes of the character that are well-formed
+        for (; j < n && i + j < in.size(); j++) {
+            unsigned char d = (unsigned char)in[i + j], lo = 0x80, hi = 0xBF;
+            if (j == 1 && c == 0xE0) lo = 0xA0; // no overlong forms, surrogates or code points past U+10FFFF
+            if (j == 1 && c == 0xED) hi = 0x9F;
+            if (j == 1 && c == 0xF0) lo = 0x90;
+            if (j == 1 && c == 0xF4) hi = 0x8F;
+            if (d < lo || d > hi) break;
+        }
+        if (n > 0 && j == n) {
+            out.append(in, i, n);
+        } else if (n > 0 && i + j == in.size() && !last) {
+            carry = in.substr(i);
+            break;
+        } else {
+            out += "\xEF\xBF\xBD";
+        }
+        i += n > 0 ? j : 1;
+    }
+    return out;
+}
+
 JsonValue error_content(const std::string& error) {
     JsonValue content = json_object();
     content.o["ename"] = json_string("Error");
@@ -38,27 +70,38 @@ void send_execute_reply(zmq::socket_t& shell, const Message& req, const std::str
 
 // Sends the cell to the kernel process and forwards its output frames to IOPub
 // until the kernel answers "ok" or "error". Returns false if the kernel died.
+// A silent cell publishes nothing but busy and idle, as Jupyter's protocol asks.
 bool handle_execute_request(zmq::socket_t& shell, zmq::socket_t& iopub, KernelProcess& kernel,
     const Message& req, size_t& execution_count, const std::string& key)
 {
-    if (!req.content["silent"].b && req.content["store_history"].b)
+    bool silent = req.content["silent"].b;
+    if (!silent && req.content["store_history"].b)
         execution_count++;
 
     std::string code = req.content["code"].s;
-    send_execute_input(iopub, req, code, execution_count, key);
+    if (!silent) send_execute_input(iopub, req, code, execution_count, key);
 
     std::string cell_id = req.metadata["cellId"].s; // sent by JupyterLab / Notebook 7
     bool alive = (cell_id.empty() || kernel.write_frame("cell", cell_id)) && kernel.write_frame("exec", code);
 
-    std::string tag, payload, error;
+    std::string tag, payload, error, carry[3]; // carry: the start of a character, for stdout, stderr and error
+    const char* streams[2] = { "stdout", "stderr" };
     while (alive && (alive = kernel.read_frame(tag, payload))) {
-        if (tag == "stdout" || tag == "stderr") send_stream(iopub, req, tag, payload, key);
+        int s = tag == "stdout" ? 0 : tag == "stderr" ? 1 : -1;
+        if (s >= 0) {
+            std::string text = valid_utf8(carry[s], payload, false);
+            if (!silent && !text.empty()) send_stream(iopub, req, tag, text, key);
+        }
         else if (tag == "ok") break;
-        else if (tag == "error") { error = payload.empty() ? "error" : payload; break; }
+        else if (tag == "error") { error = payload.empty() ? "error" : valid_utf8(carry[2], payload, true); break; }
+    }
+    for (int s = 0; s < 2; s++) {
+        std::string rest = valid_utf8(carry[s], "", true);
+        if (!silent && !rest.empty()) send_stream(iopub, req, streams[s], rest, key);
     }
     if (!alive) error = "The kernel process died.";
 
-    if (!error.empty()) publish(iopub, req, "error", error_content(error), key);
+    if (!error.empty() && !silent) publish(iopub, req, "error", error_content(error), key);
     send_execute_reply(shell, req, error, execution_count, key);
     return alive;
 }
