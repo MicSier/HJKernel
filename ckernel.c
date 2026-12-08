@@ -441,34 +441,38 @@ static bool is_c_name(const char *s)
     return true;
 }
 
+// Copies size bytes at offset off of the file into out; false when the file is too short. Structures in
+// the file are copied out, never pointed at: TinyCC does not align its section headers.
+static bool copy_out(const String_Builder *file, size_t off, void *out, size_t size)
+{
+    if (off > file->count || size > file->count - off) return false;
+    memcpy(out, file->items + off, size);
+    return true;
+}
+
 // The writable globals with C names in an ELF file (a shared library or an object file), from its symbol
 // table. Constants, thread-locals and .data.rel.ro (made read-only after loading) are left out.
 static void read_globals(const char *path, Globals *out)
 {
     clear_globals(out);
     String_Builder file = {0};
-    if (!read_entire_file(path, &file) || file.count < sizeof(Elf64_Ehdr) || memcmp(file.items, ELFMAG, SELFMAG) != 0
-        || file.items[EI_CLASS] != ELFCLASS64) {
-        sb_free(file);
-        return;
-    }
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)file.items;
-    const Elf64_Shdr *sh = (const Elf64_Shdr *)(file.items + eh->e_shoff);
-    const char *section_names = file.items + sh[eh->e_shstrndx].sh_offset;
-    for (size_t i = 0; i < eh->e_shnum; i++) {
-        if (sh[i].sh_type != SHT_SYMTAB) continue;
-        const Elf64_Sym *sym = (const Elf64_Sym *)(file.items + sh[i].sh_offset);
-        const char *names = file.items + sh[sh[i].sh_link].sh_offset;
-        for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); k++) {
-            const char *name = names + sym[k].st_name;
-            if (ELF64_ST_TYPE(sym[k].st_info) != STT_OBJECT || sym[k].st_size == 0 || !is_c_name(name)) continue;
-            if (sym[k].st_shndx != SHN_COMMON) {
-                if (sym[k].st_shndx == SHN_UNDEF || sym[k].st_shndx >= eh->e_shnum) continue;
-                const Elf64_Shdr *section = &sh[sym[k].st_shndx];
-                if (!(section->sh_flags & SHF_WRITE) || strncmp(section_names + section->sh_name, ".data.rel.ro", 12) == 0)
+    Elf64_Ehdr eh;
+    Elf64_Shdr sh, section_names, symbol_names, section;
+    Elf64_Sym sym;
+    bool ok = read_entire_file(path, &file) && copy_out(&file, 0, &eh, sizeof eh) && memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0
+              && eh.e_ident[EI_CLASS] == ELFCLASS64 && copy_out(&file, eh.e_shoff + eh.e_shstrndx * sizeof sh, &section_names, sizeof sh);
+    for (size_t i = 0; ok && i < eh.e_shnum && copy_out(&file, eh.e_shoff + i * sizeof sh, &sh, sizeof sh); i++) {
+        if (sh.sh_type != SHT_SYMTAB || !copy_out(&file, eh.e_shoff + sh.sh_link * sizeof sh, &symbol_names, sizeof sh)) continue;
+        for (size_t k = 0; k < sh.sh_size / sizeof sym && copy_out(&file, sh.sh_offset + k * sizeof sym, &sym, sizeof sym); k++) {
+            const char *name = file.items + symbol_names.sh_offset + sym.st_name;
+            if (ELF64_ST_TYPE(sym.st_info) != STT_OBJECT || sym.st_size == 0 || !is_c_name(name)) continue;
+            if (sym.st_shndx != SHN_COMMON) {
+                if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= eh.e_shnum
+                    || !copy_out(&file, eh.e_shoff + sym.st_shndx * sizeof sh, &section, sizeof sh)) continue;
+                if (!(section.sh_flags & SHF_WRITE) || strncmp(file.items + section_names.sh_offset + section.sh_name, ".data.rel.ro", 12) == 0)
                     continue;
             }
-            Global g = { copy(name), sym[k].st_value, sym[k].st_size };
+            Global g = { copy(name), sym.st_value, sym.st_size };
             da_append(out, g);
         }
     }

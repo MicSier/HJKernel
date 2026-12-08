@@ -1,4 +1,9 @@
-# Builds HJKernel and runs its tests (./nob test) on every pull request and on every push to main.
+# Builds HJKernel and runs its tests (./nob test) on every pull request and on every push to main, in four jobs:
+#   ubuntu    Ubuntu 24.04 with gcc, TinyCC 0.9.27 and Python from actions/setup-python
+#   no-tcc    the same without TinyCC, so every cell builds with cc
+#   sanitize  the same, against a build with AddressSanitizer and UBSan (./nob test --sanitize)
+#   arch      an Arch Linux container: the gcc, glibc, TinyCC snapshot and Python of the main test machine
+# HJ_WERROR makes compiler warnings in HJKernel's own files errors.
 name: CI
 
 on:
@@ -10,15 +15,27 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older, still running check.
+# A new push to a pull request cancels its older, still running checks.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  HJ_WERROR: 1
+  RG_DIR: RG
+
 jobs:
-  build-and-test:
+  ubuntu:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: ubuntu, packages: tcc, test: ./nob test }
+          - { name: no-tcc, packages: "", test: ./nob test }
+          - { name: sanitize, packages: tcc, test: ./nob test --sanitize }
     steps:
       - uses: actions/checkout@v6
 
@@ -28,11 +45,16 @@ jobs:
           repository: MicSier/RG
           path: RG
 
-      # gcc is preinstalled. Tests that build cells run with tcc and with cc; RG's notebook needs GMP.
-      - name: Install libraries and TinyCC
+      # gcc is preinstalled; RG's notebook needs GMP.
+      - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tcc libzmq3-dev cppzmq-dev libgmp-dev
+          sudo apt-get install -y --no-install-recommends libzmq3-dev cppzmq-dev libgmp-dev ${{ matrix.packages }}
+
+      # The runner's address-space randomization is too wide for the AddressSanitizer of gcc 13.
+      - name: Narrow address-space randomization
+        if: matrix.name == 'sanitize'
+        run: sudo sysctl vm.mmap_rnd_bits=28
 
       - uses: actions/setup-python@v6
         with:
@@ -44,8 +66,44 @@ jobs:
       - name: Show tool versions
         run: |
           cc --version | head -n 1
-          tcc -v
+          getconf GNU_LIBC_VERSION
+          tcc -v || echo "no tcc"
           python --version
+
+      - name: Build
+        run: cc -o nob nob.c && ./nob
+
+      - name: Test
+        run: ${{ matrix.test }}
+
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      # git before checkout, so that RG is a git repository (the RG test reads its committed notebook).
+      - name: Install packages
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git gmp tcc zeromq cppzmq python
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v6
+
+      - uses: actions/checkout@v6
+        with:
+          repository: MicSier/RG
+          path: RG
+
+      # Arch's Python does not take pip install, so a virtual environment as in docs/arch.md.
+      - name: Install jupyter_client, nbclient and pytest
+        run: python -m venv /venv && /venv/bin/pip install jupyter_client nbclient pytest
+
+      - name: Show tool versions
+        run: |
+          cc --version | head -n 1
+          getconf GNU_LIBC_VERSION
+          tcc -v
+          /venv/bin/python --version
 
       - name: Build
         run: cc -o nob nob.c && ./nob
@@ -53,4 +111,4 @@ jobs:
       - name: Test
         run: ./nob test
         env:
-          RG_DIR: RG
+          PYTHON: /venv/bin/python

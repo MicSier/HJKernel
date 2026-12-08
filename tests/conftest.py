@@ -109,7 +109,7 @@ class Kernel:
     def ok(self, code, cell_id=None):
         """Runs a cell that must succeed."""
         cell = self.run(code, cell_id)
-        assert cell.status == "ok", cell
+        assert cell.status == "ok", f"{cell!r}" + (f"\nits stderr:\n{cell.stderr}" if cell.stderr else "")
         return cell
 
     def fails(self, code, cell_id=None):
