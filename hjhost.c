@@ -7,7 +7,7 @@
 //
 // Commands and answers are frames as in the README, "<tag> <length>\n<payload>":
 //
-//   run "<library path>\n<function>\n<copies>"  ->  ok "<load ms> <fork ms> <run ms> <result> <checkpoints>",
+//   run "<library path>\n<function>\n<copies>"  ->  ok "<load ms> <fork ms> <run ms> <result> <checkpoints> <dropped>",
 //                                                   error "<message>", back "<how>" or ended "<how>"
 //   undo ""                                     ->  back "exit 0" or error "<message>"
 //
@@ -19,8 +19,10 @@
 //
 // Checkpoints: before each cell the host forks. The child runs the cell and, if the cell returns,
 // becomes the host; the parent sleeps as a checkpoint of the state before the cell. The last three are
-// kept. When a process running a cell ends (a crash, an interrupt, exit()), the checkpoint above it takes
-// over and answers back "signal <n>" or "exit <n>": everything is as before the cell. undo ends the host,
+// kept: the cell that makes a fourth ends the oldest, and <dropped> is its process id (else 0) for ckernel
+// to reap. Its parent, an older checkpoint, ended before it, so by then it is ckernel's child. When a process
+// running a cell ends (a crash, an interrupt, exit()), the checkpoint above it takes over and answers
+// back "signal <n>" or "exit <n>": everything is as before the cell. undo ends the host,
 // and the newest checkpoint takes over the same way. A host with more than one thread cannot fork safely
 // (the child would have only the forking thread), so it drops its checkpoints and runs cells itself; if
 // one of those ends it, its parent answers ended "<how>" and ckernel starts a new host.
@@ -51,6 +53,7 @@
 // Shared by all host processes: the process that is the host, and the checkpoints, the newest last.
 static struct { pid_t host, checkpoints[KEEP + 1]; int count; } *chain;
 static char *current; // load address of the library loaded last, which holds the globals' values
+static pid_t dropped; // the checkpoint commit() ended, 0 if none
 
 static double now_ms(void)
 {
@@ -126,7 +129,8 @@ static void commit(pid_t parent)
 {
     chain->checkpoints[chain->count++] = parent;
     if (chain->count > KEEP) {
-        kill(chain->checkpoints[0], SIGKILL);
+        dropped = chain->checkpoints[0];
+        kill(dropped, SIGKILL);
         memmove(chain->checkpoints, chain->checkpoints + 1, KEEP * sizeof(pid_t));
         chain->count = KEEP;
     }
@@ -204,9 +208,10 @@ static void run(char *payload)
     double done = now_ms();
     fflush(stdout);
     fflush(stderr);
+    dropped = 0;
     if (child == 0) commit(parent);
-    answer("ok", "%.3f %.3f %.3f %d %d", loaded - start, child == 0 ? forked - loaded : -1.0, done - forked, result,
-           chain->count);
+    answer("ok", "%.3f %.3f %.3f %d %d %d", loaded - start, child == 0 ? forked - loaded : -1.0, done - forked, result,
+           chain->count, (int)dropped);
 }
 
 int main(void)

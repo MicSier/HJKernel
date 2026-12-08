@@ -26,8 +26,13 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 | kernel -> bridge | `error`  | the cell failed; payload is the message to show                         |
 
 Every `exec` is answered by zero or more `stdout`/`stderr` frames and then exactly one `ok` or `error`.
+Payloads are bytes, and a frame may end inside a character: HJNKernel joins split characters again and
+replaces bytes that are not UTF-8 with U+FFFD before the text goes to Jupyter.
 The kernel's stderr is not part of the protocol: it is passed through to Jupyter's log.
-If the kernel process exits, HJNKernel exits too and Jupyter restarts both.
+If the kernel process exits, HJNKernel ends whatever it started and exits too, and Jupyter restarts both.
+On shutdown HJNKernel closes the kernel's stdin and gives it two seconds to exit (the C kernel removes its
+scratch directory then), before it ends what is left. Completion, inspection and `is_complete` requests get
+empty answers for now.
 
 Interrupting: on Linux/macOS the process group of HJNKernel (which Jupyter starts as a new session) gets
 `SIGINT`. HJNKernel ignores it and the kernel decides: the C kernel survives and only the running
@@ -124,12 +129,23 @@ pip install jupyter_client nbclient pytest
 ```
 
 The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter
-does, one kernel per test. They are grouped by subject: [test_protocol.py](tests/test_protocol.py)
-(Jupyter messages), [test_cells.py](tests/test_cells.py) (kinds of cells and magics),
-[test_host.py](tests/test_host.py) (live output, globals, rollback, `//%undo`, interrupts),
-[test_compilers.py](tests/test_compilers.py) (TinyCC and its fallback to `cc`) and
-[test_notebooks.py](tests/test_notebooks.py) (`tests/bench.py` and RG's notebook), with shared fixtures
-in [conftest.py](tests/conftest.py). Tests that build cells run once with `tcc` and once with `cc`.
+does, one kernel per test unless noted. They are grouped by subject, with shared fixtures in
+[conftest.py](tests/conftest.py):
+
+| File | What it tests |
+| --- | --- |
+| [test_protocol.py](tests/test_protocol.py) | Jupyter messages: kernel info, execution counts, busy and idle, silent cells, empty completion replies, shutdown, a kernel that dies |
+| [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
+| [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
+| [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
+| [test_host.py](tests/test_host.py) | Live output, kinds of globals, crashes and rollback, `//%undo`, interrupts during the build and the run |
+| [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
+| [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
+| [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py` and RG's notebook |
+
+Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
+seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.
 
 A test that needs something missing is skipped, and the summary at the end gives the reason: `tcc` not on
 the PATH, or no [RG](https://github.com/MicSier/RG) checkout next to this repository (`RG_DIR` names
@@ -140,8 +156,8 @@ other than `build/`.
 `--sanitize` builds the bridge, `ckernel` and `hjhost` with AddressSanitizer and UndefinedBehaviorSanitizer
 into `build/sanitize/` and runs the tests against them. A memory error or undefined behaviour in HJKernel's
 own code ends the process with a report, so a test fails. AddressSanitizer also writes its reports, leaks
-found when a process exits included, to `build/sanitize/report.*`, and any such file fails the run. Cells themselves are not instrumented, and their crashes stay plain
-signals. `HJ_WERROR=1` makes compiler warnings in HJKernel's own files errors.
+found when a process exits included, to `build/sanitize/report.*`, and any such file fails the run. Cells
+themselves are not instrumented, and their crashes stay plain signals. `HJ_WERROR=1` makes compiler warnings in HJKernel's own files errors.
 
 CI runs the tests on every pull request in four jobs: `ubuntu` (Ubuntu 24.04, TinyCC 0.9.27), `arch` (an
 Arch Linux container with Arch's current gcc, glibc and TinyCC), `no-tcc` (every cell built with `cc`) and
