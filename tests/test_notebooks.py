@@ -65,16 +65,40 @@ def test_bench_finds_a_failing_cell(bench):
     assert "ERROR" in r.stdout
 
 
-@pytest.mark.linux
-def test_rg_notebook_reproduces_its_outputs(bench, compiler):
+@pytest.fixture
+def rg_notebook():
     """RG's notebook (github.com/MicSier/RG next to this repository, or at $RG_DIR) as committed, so that
-    outputs saved while trying it in JupyterLab do not count."""
+    outputs saved while trying it in JupyterLab do not count; cymcalc.h is found in RG's folder."""
     if not os.path.isdir(RG):
         pytest.skip(f"no RG checkout at {RG} (clone github.com/MicSier/RG there, or set RG_DIR)")
     r = subprocess.run(["git", "-C", RG, "show", "HEAD:rsrg_ising.ipynb"], capture_output=True, text=True)
     if r.returncode != 0:
         pytest.skip(f"no rsrg_ising.ipynb committed in {RG}: {r.stderr.strip()}")
     nb = nbformat.reads(r.stdout, as_version=4)
-    nb.cells[1].source = nb.cells[1].source.replace("//%cflags: -I.", "//%cflags: -I" + RG)  # cymcalc.h
-    r, _ = bench(nb, "-n", "1", compiler=compiler)
+    nb.cells[1].source = nb.cells[1].source.replace("//%cflags: -I.", "//%cflags: -I" + RG)
+    return nb
+
+
+@pytest.mark.linux
+def test_rg_notebook_reproduces_its_outputs(bench, compiler, rg_notebook):
+    r, _ = bench(rg_notebook, "-n", "1", compiler=compiler)
     assert r.returncode == 0, r.stdout + r.stderr  # every output as committed
+
+
+@pytest.mark.linux
+def test_rg_notebook_on_prebuilt_libraries(bench, compiler, rg_notebook, tmp_path):
+    """CymCalc built once by //%use: instead of in every cell, and GMP loaded by //%use: instead of linked;
+    the second run finds CymCalc in the cache."""
+    setup = rg_notebook.cells[1]
+    for old, new in (("//%ldflags: -lgmp", "//%use: gmp"),
+                     ("#define CYMCALC_IMPLEMENTATION", "//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION")):
+        assert old in setup.source
+        setup.source = setup.source.replace(old, new)
+    built = []
+    for _ in range(2):
+        r, _ = bench(rg_notebook, "-n", "1", compiler=compiler)
+        assert r.returncode == 0, r.stdout + r.stderr
+        cache = os.path.join(tmp_path, "cache", "hjkernel")
+        built.append({name: os.stat(os.path.join(cache, name)).st_mtime_ns for name in os.listdir(cache)})
+    assert len(built[0]) == 1
+    assert built[1] == built[0]  # the same library, not built again
