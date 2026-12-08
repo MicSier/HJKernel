@@ -4,17 +4,23 @@
 //     ./nob                builds build/HJNKernel, build/ckernel and (not on Windows) build/hjhost
 //     ./nob install        ... and registers the C kernel with Jupyter
 //     ./nob test [ARGS]    ... and runs the tests with pytest, passing ARGS on (./nob test -k undo)
+//     ./nob test --sanitize [ARGS]
+//                          ... and runs them against a build with AddressSanitizer and UBSan, in build/sanitize/
 //
+// HJ_WERROR=1 makes compiler warnings in HJKernel's own files errors, as in CI.
 // nob rebuilds itself whenever this file changes.
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
 #define BUILD_DIR "build/"
+#define SANITIZE_DIR BUILD_DIR "sanitize/"
 
 #ifdef _WIN32
 #  define EXE ".exe"
+#  define WINDOWS 1
 #else
 #  define EXE ""
+#  define WINDOWS 0
 #endif
 
 // MSVC only: where libzmq and cppzmq live (same paths as in HJNKernel.vcxproj).
@@ -22,34 +28,51 @@
 #define CPPZMQ_INCLUDE "C:/Users/48733/source/repos/cppzmq"
 #define ZMQ_LIB        "C:/Users/48733/source/repos/libzmq/build/lib/Debug/libzmq-v143-mt-gd-4_3_6.lib"
 
-static bool build_bridge(Cmd *cmd)
-{
 #if defined(_MSC_VER) && !defined(__clang__)
-    cmd_append(cmd, "cl.exe", "/nologo", "/std:c++20", "/EHsc", "/W3",
-               "/I", ZMQ_INCLUDE, "/I", CPPZMQ_INCLUDE,
-               "/Fe:" BUILD_DIR "HJNKernel.exe", "/Fo:" BUILD_DIR,
-               "HJNKernel.cpp", ZMQ_LIB);
+#  define MSVC 1
 #else
-    cmd_append(cmd, "c++", "-std=c++20", "-Wall", "-Wextra",
-               "-o", BUILD_DIR "HJNKernel", "HJNKernel.cpp", "-lzmq");
+#  define MSVC 0
 #endif
-    return cmd_run(cmd);
+
+// Flags for HJKernel's own files with gcc or clang: warnings, errors with HJ_WERROR, and the sanitizers.
+static void own_flags(Cmd *cmd, bool sanitize)
+{
+    cmd_append(cmd, "-Wall", "-Wextra");
+    if (getenv("HJ_WERROR")) cmd_append(cmd, "-Werror");
+    // UBSan stops at its first report (it would print to stderr and go on, which for hjhost is the cell's output).
+    if (sanitize) cmd_append(cmd, "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer");
 }
 
-static bool build_ckernel(Cmd *cmd)
+// Builds dir/HJNKernel, dir/ckernel and (not on Windows) dir/hjhost.
+static bool build(Cmd *cmd, const char *dir, bool sanitize)
 {
-#if defined(_MSC_VER) && !defined(__clang__)
-    cmd_append(cmd, "cl.exe", "/nologo", "/W3", "/Fe:" BUILD_DIR "ckernel.exe", "/Fo:" BUILD_DIR, "ckernel.c");
+#if MSVC
+    (void)sanitize;
+    cmd_append(cmd, "cl.exe", "/nologo", "/std:c++20", "/EHsc", "/W3",
+               "/I", ZMQ_INCLUDE, "/I", CPPZMQ_INCLUDE,
+               temp_sprintf("/Fe:%sHJNKernel.exe", dir), temp_sprintf("/Fo:%s", dir),
+               "HJNKernel.cpp", ZMQ_LIB);
+    if (!cmd_run(cmd)) return false;
+    cmd_append(cmd, "cl.exe", "/nologo", "/W3", temp_sprintf("/Fe:%sckernel.exe", dir), temp_sprintf("/Fo:%s", dir), "ckernel.c");
+    return cmd_run(cmd);
 #else
-    cmd_append(cmd, "cc", "-Wall", "-Wextra", "-o", BUILD_DIR "ckernel", "ckernel.c");
-#endif
+    cmd_append(cmd, "c++", "-std=c++20");
+    own_flags(cmd, sanitize);
+    cmd_append(cmd, "-o", temp_sprintf("%sHJNKernel", dir), "HJNKernel.cpp", "-lzmq");
     if (!cmd_run(cmd)) return false;
-#ifndef _WIN32
+    cmd_append(cmd, "cc");
+    own_flags(cmd, sanitize);
+    cmd_append(cmd, "-o", temp_sprintf("%sckernel", dir), "ckernel.c");
+    if (!cmd_run(cmd)) return false;
+#  ifndef _WIN32
     // The process that runs statement cells; ckernel finds it next to itself.
-    cmd_append(cmd, "cc", "-Wall", "-Wextra", "-o", BUILD_DIR "hjhost", "hjhost.c", "-ldl");
+    cmd_append(cmd, "cc");
+    own_flags(cmd, sanitize);
+    cmd_append(cmd, "-o", temp_sprintf("%shjhost", dir), "hjhost.c", "-ldl");
     if (!cmd_run(cmd)) return false;
-#endif
+#  endif
     return true;
+#endif
 }
 
 // Writes build/kernelspec/kernel.json with absolute paths and runs `jupyter kernelspec install`.
@@ -77,19 +100,59 @@ static bool install_kernelspec(Cmd *cmd)
     return cmd_run(cmd);
 }
 
+#ifndef _WIN32
+// Sanitizer reports go to files SANITIZE_DIR/report.<pid>, from every process of the sanitized build. A
+// cell's own crash stays a plain signal (handle_*=0), as the tests expect.
+static void report_to_files(void)
+{
+    File_Paths names = {0};
+    read_entire_dir(SANITIZE_DIR, &names);
+    for (size_t i = 0; i < names.count; i++)
+        if (strncmp(names.items[i], "report.", 7) == 0) delete_file(temp_sprintf(SANITIZE_DIR "%s", names.items[i]));
+    const char *options = temp_sprintf("log_path=%s/" SANITIZE_DIR "report:print_stacktrace=1:handle_segv=0:"
+                                       "handle_sigbus=0:handle_sigfpe=0:handle_sigill=0:handle_abort=0",
+                                       get_current_dir_temp());
+    setenv("ASAN_OPTIONS", options, 1);
+    setenv("UBSAN_OPTIONS", options, 1);
+    setenv("HJ_BUILD", SANITIZE_DIR, 1);
+}
+
+// Prints the reports the sanitized processes wrote; false if there were any.
+static bool no_reports(void)
+{
+    File_Paths names = {0};
+    bool none = read_entire_dir(SANITIZE_DIR, &names);
+    for (size_t i = 0; i < names.count; i++) {
+        if (strncmp(names.items[i], "report.", 7) != 0) continue;
+        String_Builder report = {0};
+        read_entire_file(temp_sprintf(SANITIZE_DIR "%s", names.items[i]), &report);
+        nob_log(ERROR, "sanitizer report " SANITIZE_DIR "%s:\n%.*s", names.items[i], (int)report.count, report.items);
+        sb_free(report);
+        none = false;
+    }
+    return none;
+}
+#endif
+
 // Runs tests/ with pytest in $PYTHON (default python3). -ra lists every test that did not pass, with the
 // reason for each skip; arguments after "test" go to pytest.
-static bool run_tests(Cmd *cmd, int argc, char **argv)
+static bool run_tests(Cmd *cmd, int argc, char **argv, bool sanitize)
 {
     const char *python = getenv("PYTHON");
 #ifdef _WIN32
     if (!python) python = "python";
 #else
     if (!python) python = "python3";
+    if (sanitize) report_to_files();
 #endif
     cmd_append(cmd, python, "-m", "pytest", "tests", "-ra");
-    for (int i = 2; i < argc; i++) cmd_append(cmd, argv[i]);
-    return cmd_run(cmd);
+    for (int i = 2; i < argc; i++)
+        if (strcmp(argv[i], "--sanitize") != 0) cmd_append(cmd, argv[i]);
+    bool ok = cmd_run(cmd);
+#ifndef _WIN32
+    if (sanitize && !no_reports()) ok = false;
+#endif
+    return ok;
 }
 
 int main(int argc, char **argv)
@@ -98,10 +161,17 @@ int main(int argc, char **argv)
 
     if (!mkdir_if_not_exists(BUILD_DIR)) return 1;
 
+    bool test = argc > 1 && strcmp(argv[1], "test") == 0, sanitize = false;
+    for (int i = 2; test && i < argc; i++) sanitize |= strcmp(argv[i], "--sanitize") == 0;
+    if (sanitize && WINDOWS) {
+        nob_log(ERROR, "--sanitize needs gcc or clang on Linux or macOS");
+        return 1;
+    }
+
     Cmd cmd = {0};
-    if (!build_bridge(&cmd)) return 1;
-    if (!build_ckernel(&cmd)) return 1;
+    if (!build(&cmd, BUILD_DIR, false)) return 1;
+    if (sanitize && (!mkdir_if_not_exists(SANITIZE_DIR) || !build(&cmd, SANITIZE_DIR, true))) return 1;
     if (argc > 1 && strcmp(argv[1], "install") == 0 && !install_kernelspec(&cmd)) return 1;
-    if (argc > 1 && strcmp(argv[1], "test") == 0 && !run_tests(&cmd, argc, argv)) return 1;
+    if (test && !run_tests(&cmd, argc, argv, sanitize)) return 1;
     return 0;
 }
