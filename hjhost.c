@@ -10,6 +10,7 @@
 //   run "<library path>\n<function>\n<copies>"  ->  ok "<load ms> <fork ms> <run ms> <result> <checkpoints> <dropped>",
 //                                                   error "<message>", back "<how>" or ended "<how>"
 //   undo ""                                     ->  back "exit 0" or error "<message>"
+//   use "<library>\n<library>\n..."             ->  ok "" or error "<message>"
 //
 // The function has the type int f(void); ckernel reports a result other than 0 like a program's exit
 // code. Each line of copies, "<from> <to> <size>" in hex, copies a global from the library loaded
@@ -26,6 +27,9 @@
 // and the newest checkpoint takes over the same way. A host with more than one thread cannot fork safely
 // (the child would have only the forking thread), so it drops its checkpoints and runs cells itself; if
 // one of those ends it, its parent answers ended "<how>" and ckernel starts a new host.
+//
+// use comes first, before any cell: it loads the libraries of the notebook's //%use: lines for good, with
+// their symbols visible to every library loaded after them.
 //
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. Interrupts
 // (SIGINT) are ignored except while a cell runs.
@@ -214,6 +218,16 @@ static void run(char *payload)
            chain->count, (int)dropped);
 }
 
+static void use(char *libraries)
+{
+    for (char *path = strtok(libraries, "\n"); path; path = strtok(NULL, "\n"))
+        if (!dlopen(path, RTLD_NOW | RTLD_GLOBAL)) {
+            answer("error", "%s", dlerror());
+            return;
+        }
+    answer("ok", "");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -227,6 +241,7 @@ int main(void)
     char tag[32], *payload;
     while ((payload = read_command(tag))) {
         if (strcmp(tag, "run") == 0) run(payload);
+        else if (strcmp(tag, "use") == 0) use(payload);
         else if (strcmp(tag, "undo") == 0 && chain->count == 0) answer("error", "nothing to undo");
         else if (strcmp(tag, "undo") == 0) _exit(0); // the newest checkpoint takes over and answers
         free(payload);

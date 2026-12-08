@@ -18,7 +18,9 @@
 //
 // Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
 // linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
-// A line "//%time" in a cell prints how long it took to build, load, fork and run.
+// A line "//%time" in a cell prints how long it took to build, load, fork and run. Lines "//%use: ..." in
+// a definition name libraries built once, which every later build links and the host loads (see Dependencies).
+#define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
@@ -46,7 +48,9 @@
 #  define EXE ""
 #endif
 
-typedef struct { char *id, *code; bool needs_cc; } Def; // needs_cc: TinyCC rejected it, cc did not
+typedef struct { char *spec, *path, *cflags; bool system, built; } Use; // a //%use: line, its library, its headers' flags
+typedef struct { Use *items; size_t count, capacity; } Uses;
+typedef struct { char *id, *code; bool needs_cc; Uses uses; } Def; // needs_cc: TinyCC rejected it, cc did not
 typedef struct { Def *items; size_t count, capacity; } Defs;
 typedef struct { char *name; size_t addr, size; } Global; // addr: where it is in its library
 typedef struct { Global *items; size_t count, capacity; } Globals;
@@ -66,6 +70,7 @@ static char session_cc[256];          // the compiler chosen for the session (se
 static const char *build_cc;          // the compiler of the build in progress
 static String_Builder scope_log = {0}; // what it said when the cell did not compile at file scope
 static volatile sig_atomic_t interrupted; // an interrupt came during the cell (POSIX)
+static Uses build_uses = {0};         // the libraries the build in progress uses: the definitions' and the cell's
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -115,15 +120,35 @@ static Def *find_def(const char *id)
     return NULL;
 }
 
-static void set_def(const char *id, const char *code, bool needs_cc)
+static void free_uses(Uses *uses)
+{
+    for (size_t i = 0; i < uses->count; i++) {
+        free(uses->items[i].spec);
+        free(uses->items[i].path);
+        free(uses->items[i].cflags);
+    }
+    free(uses->items);
+    *uses = (Uses){0};
+}
+
+// Appends the uses in from to to, sharing their strings. (da_append_many would hand memcpy a null pointer for none.)
+static void add_uses(Uses *to, const Uses *from)
+{
+    if (from->count > 0) da_append_many(to, from->items, from->count);
+}
+
+// Stores the definition, which takes over uses.
+static void set_def(const char *id, const char *code, bool needs_cc, Uses uses)
 {
     Def *d = find_def(id);
     if (d) {
         free(d->code);
+        free_uses(&d->uses);
         d->code = copy(code);
         d->needs_cc = needs_cc;
+        d->uses = uses;
     } else {
-        Def new_def = { copy(id), copy(code), needs_cc };
+        Def new_def = { copy(id), copy(code), needs_cc, uses };
         da_append(&defs, new_def);
     }
 }
@@ -134,6 +159,7 @@ static void remove_def(const char *id)
     if (!d) return;
     free(d->id);
     free(d->code);
+    free_uses(&d->uses);
     memmove(d, d + 1, (size_t)(defs.items + defs.count - (d + 1)) * sizeof(Def));
     defs.count--;
 }
@@ -240,6 +266,13 @@ static void append_flags(Cmd *cmd, const char *magic)
 static bool add_gnu_stack(const char *path);
 #endif
 
+// Adds the space-separated words of text to the command.
+static void append_words(Cmd *cmd, const char *text)
+{
+    String_View rest = sv_from_cstr(text);
+    while ((rest = sv_trim(rest)).count > 0) cmd_append(cmd, temp_sv_to_cstr(sv_chop_by_delim(&rest, ' ')));
+}
+
 static bool is_tcc(const char *cc)
 {
     const char *slash = strrchr(cc, '/');
@@ -261,6 +294,7 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     bool tcc = is_tcc(build_cc);
     cmd_append(&cmd, build_cc, "-Werror=implicit-int", src);
     append_flags(&cmd, "//%cflags:");
+    for (size_t i = 0; i < build_uses.count; i++) append_words(&cmd, build_uses.items[i].cflags);
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
     if (kind == LIBRARY && tcc) cmd_append(&cmd, "-g"); // else TinyCC keeps no symbol table for read_globals()
 #  ifdef __linux__
@@ -272,6 +306,11 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     else if (kind == OBJECT)  cmd_append(&cmd, "-c", "-o", exe);
     else                     cmd_append(&cmd, "-o", exe, "-lm");
 #endif
+    for (size_t i = 0; (kind == LIBRARY || kind == PROGRAM) && i < build_uses.count; i++) {
+        const char *path = build_uses.items[i].path, *slash = strrchr(path, '/');
+        cmd_append(&cmd, path);
+        if (!build_uses.items[i].system) cmd_append(&cmd, temp_sprintf("-Wl,-rpath=%.*s", (int)(slash - path), path));
+    }
     if (kind == LIBRARY || kind == PROGRAM) append_flags(&cmd, "//%ldflags:");
     const char *out = temp_sprintf("%s/cc.out", dir), *err = temp_sprintf("%s/cc.err", dir);
     failures.count = 0;
@@ -311,11 +350,246 @@ static bool run_program(const char *exe, double *run_ms, String_Builder *error)
     return ok;
 }
 
+// Dependencies: a line "//%use: <what>" in a definition cell names a library that is built once and that
+// every later build links and the host loads when it starts, so that cells compile only notebook code.
+// <what> is one of
+//   gmp                                 a library of the system: lib<name>.so, with pkg-config's flags
+//   build/libfoo.so                     a library built elsewhere
+//   cymcalc.h impl=CYMCALC_IMPLEMENTATION
+//                                       a single-header library: its implementation, built once with cc -O2
+//                                       into the cache (~/.cache/hjkernel), named after a hash of the header
+// The paths are relative to the notebook's folder; a header is looked for in the -I folders of //%cflags: too.
+
+// The uses of every definition except the one with this id (NULL: all), in notebook order. Shares their strings.
+static void active_uses(const char *except_id, Uses *out)
+{
+    out->count = 0;
+    for (size_t i = 0; i < defs.count; i++)
+        if (!except_id || strcmp(defs.items[i].id, except_id) != 0) add_uses(out, &defs.items[i].uses);
+}
+
+// The libraries of uses, one per line: what the host loads.
+static const char *paths_of(const Uses *uses)
+{
+    String_Builder sb = {0};
+    for (size_t i = 0; i < uses->count; i++) sb_appendf(&sb, "%s\n", uses->items[i].path);
+    const char *paths = temp_sprintf("%.*s", (int)sb.count, sb.items ? sb.items : "");
+    sb_free(sb);
+    return paths;
+}
+
+#ifdef __linux__
+// Runs cmd and returns its stdout without surrounding blanks, or NULL when it fails.
+static const char *output_of(Cmd *cmd)
+{
+    const char *out = temp_sprintf("%s/use.out", dir);
+    failures.count = 0;
+    String_Builder sb = {0};
+    bool ok = cmd_run(cmd, .stdout_path = out, .stderr_path = NULL_DEVICE) && read_entire_file(out, &sb);
+    const char *text = ok ? temp_sv_to_cstr(sv_trim(sb_to_sv(sb))) : NULL;
+    sb_free(sb);
+    return text;
+}
+
+static bool is_elf(const char *path)
+{
+    char magic[SELFMAG] = {0};
+    FILE *f = fopen(path, "rb");
+    bool elf = f && fread(magic, 1, SELFMAG, f) == SELFMAG && memcmp(magic, ELFMAG, SELFMAG) == 0;
+    if (f) fclose(f);
+    return elf;
+}
+
+// "gmp": lib<name>.so from pkg-config's -L folders or the compiler's library path, and pkg-config's other flags.
+static bool use_system(const char *name, Use *use, String_Builder *error)
+{
+    Cmd cmd = {0};
+    cmd_append(&cmd, "pkg-config", "--cflags", "--libs-only-L", name);
+    const char *flags = output_of(&cmd); // NULL when pkg-config is missing or does not know the library
+    String_View rest = sv_from_cstr(flags ? flags : "");
+    String_Builder cflags = {0};
+    const char *found = NULL;
+    while ((rest = sv_trim(rest)).count > 0) {
+        String_View word = sv_chop_by_delim(&rest, ' ');
+        const char *candidate = temp_sprintf("%.*s/lib%s.so", (int)word.count - 2, word.data + 2, name);
+        if (!sv_starts_with(word, sv_from_cstr("-L"))) sb_appendf(&cflags, SV_Fmt " ", SV_Arg(word));
+        else if (!found && access(candidate, R_OK) == 0) found = candidate;
+    }
+    if (!found) {
+        cmd_append(&cmd, "cc", temp_sprintf("-print-file-name=lib%s.so", name));
+        found = output_of(&cmd);
+        if (found && !strchr(found, '/')) found = NULL; // cc names the file without a folder when it has none
+    }
+    cmd_free(cmd);
+    char *path = found ? realpath(found, NULL) : NULL;
+    if (!path)
+        sb_appendf(error, "//%%use: %s: no lib%s.so in the compiler's library path (is the library's development package installed?)", name, name);
+    else if (!is_elf(path))
+        sb_appendf(error, "//%%use: %s: %s is a linker script, not a library; //%%ldflags: -l%s links it instead", name, found, name);
+    if (!path || !is_elf(path)) {
+        free(path);
+        sb_free(cflags);
+        return false;
+    }
+    sb_append_null(&cflags);
+    *use = (Use){ .path = path, .cflags = cflags.items, .system = true };
+    return true;
+}
+
+// "build/libfoo.so": a library built elsewhere.
+static bool use_library(const char *file, Use *use, String_Builder *error)
+{
+    char *path = realpath(file, NULL);
+    if (!path || !is_elf(path)) {
+        sb_appendf(error, "//%%use: %s: %s", file, path ? "not a shared library" : "no such file");
+        free(path);
+        return false;
+    }
+    *use = (Use){ .path = path, .cflags = copy("") };
+    return true;
+}
+
+// The header, from the notebook's folder or a -I folder of a //%cflags: line in a definition or in code.
+static char *find_header(const char *file, const char *code)
+{
+    char *path = realpath(file, NULL);
+    for (size_t i = 0; !path && i <= defs.count && file[0] != '/'; i++) {
+        String_View rest = sv_from_cstr(i < defs.count ? defs.items[i].code : code), magic = sv_from_cstr("//%cflags:");
+        while (!path && rest.count > 0) {
+            String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+            if (!sv_starts_with(line, magic)) continue;
+            line = sv_from_parts(line.data + magic.count, line.count - magic.count);
+            while (!path && (line = sv_trim(line)).count > 0) {
+                String_View word = sv_chop_by_delim(&line, ' ');
+                if (sv_starts_with(word, sv_from_cstr("-I")))
+                    path = realpath(temp_sprintf("%.*s/%s", (int)word.count - 2, word.data + 2, file), NULL);
+            }
+        }
+    }
+    return path;
+}
+
+static uint64_t fnv1a(uint64_t h, const void *data, size_t size)
+{
+    for (size_t i = 0; i < size; i++) h = (h ^ ((const unsigned char *)data)[i]) * 1099511628211u;
+    return h;
+}
+
+// "cymcalc.h impl=CYMCALC_IMPLEMENTATION": the header's implementation as a library in the cache, built with
+// cc -O2 and linked with the libraries before it unless the cache has it already.
+static bool use_header(const char *file, const char *impl, const Uses *before, const char *code, Use *use, String_Builder *error)
+{
+    char *header = find_header(file, code);
+    String_Builder text = {0};
+    if (!header || !read_entire_file(header, &text)) {
+        sb_appendf(error, "//%%use: %s: no such file in the notebook's folder or the -I folders of //%%cflags: lines", file);
+        free(header);
+        return false;
+    }
+    uint64_t h = fnv1a(fnv1a(14695981039346656037u, text.items, text.count), impl, strlen(impl) + 1);
+    for (size_t i = 0; i < before->count; i++) h = fnv1a(h, before->items[i].path, strlen(before->items[i].path) + 1);
+    sb_free(text);
+
+    const char *cache = getenv("XDG_CACHE_HOME") ? getenv("XDG_CACHE_HOME") : temp_sprintf("%s/.cache", getenv("HOME") ? getenv("HOME") : "/tmp");
+    mkdir_if_not_exists(cache);
+    cache = temp_sprintf("%s/hjkernel", cache);
+    mkdir_if_not_exists(cache);
+    const char *name = strrchr(header, '/') + 1;
+    const char *lib = temp_sprintf("%s/%.*s-%016llx.so", cache, (int)(strcspn(name, ".")), name, (unsigned long long)h);
+    *use = (Use){ .path = copy(lib), .cflags = copy("") };
+    if (access(lib, R_OK) == 0) {
+        free(header);
+        return true;
+    }
+
+    const char *src = temp_sprintf("%s/use.c", dir), *partial = temp_sprintf("%s.%d", lib, (int)getpid());
+    const char *program = temp_sprintf("#define %s\n#include \"%s\"\n", impl, header);
+    Cmd cmd = {0};
+    cmd_append(&cmd, "cc", "-O2", "-shared", "-fPIC", temp_sprintf("-I%.*s", (int)(strrchr(header, '/') - header), header));
+    for (size_t i = 0; i < before->count; i++) append_words(&cmd, before->items[i].cflags);
+    cmd_append(&cmd, "-o", partial, temp_sprintf("-Wl,-soname,%s", strrchr(lib, '/') + 1), src);
+    for (size_t i = 0; i < before->count; i++) cmd_append(&cmd, before->items[i].path);
+    cmd_append(&cmd, "-lm");
+    String_Builder log = {0};
+    const char *err = temp_sprintf("%s/cc.err", dir);
+    failures.count = 0;
+    bool ok = write_entire_file(src, program, strlen(program)) && cmd_run(&cmd, .stdout_path = err, .stderr_path = err)
+              && rename(partial, lib) == 0; // whole or not at all, also for another kernel building it too
+    if (!ok) {
+        read_entire_file(err, &log);
+        sb_appendf(error, "//%%use: %s: building its implementation with cc -O2 failed:\n%.*s", file, (int)log.count, log.items);
+        free(use->path);
+        free(use->cflags);
+        delete_file(partial);
+    }
+    use->built = ok;
+    cmd_free(cmd);
+    sb_free(log);
+    free(header);
+    return ok;
+}
+#endif
+
+// The //%use: lines of the cell's code, each found or built; before: the uses of the other definitions.
+// For //%time: which header libraries were built and which came from the cache, e.g. " (built cymcalc.h)".
+static const char *use_summary(const Uses *uses)
+{
+    String_Builder sb = {0};
+    for (size_t i = 0; i < uses->count; i++)
+        if (strstr(uses->items[i].spec, "impl="))
+            sb_appendf(&sb, "%s%s %.*s", sb.count ? ", " : " (", uses->items[i].built ? "built" : "cached",
+                       (int)strcspn(uses->items[i].spec, " "), uses->items[i].spec);
+    const char *summary = sb.count ? temp_sprintf("%.*s)", (int)sb.count, sb.items) : "";
+    sb_free(sb);
+    return summary;
+}
+
+static bool resolve_uses(const char *code, const Uses *before, Uses *out, String_Builder *error)
+{
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%use:");
+    while (rest.count > 0) {
+        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (!sv_starts_with(line, magic)) continue;
+        String_View args = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
+        const char *spec = temp_sv_to_cstr(args), *name = temp_sv_to_cstr(sv_chop_by_delim(&args, ' ')), *impl = NULL;
+        args = sv_trim(args);
+        if (sv_starts_with(args, sv_from_cstr("impl="))) impl = temp_sv_to_cstr(sv_trim(sv_from_parts(args.data + 5, args.count - 5)));
+#ifdef __linux__
+        Uses all = {0};
+        add_uses(&all, before);
+        add_uses(&all, out);
+        Use use = {0};
+        bool ok = false;
+        size_t n = strlen(name);
+        if (args.count > 0 && !impl)
+            sb_appendf(error, "//%%use: %s: after the name, only impl=<macro> may follow", spec);
+        else if (impl)
+            ok = use_header(name, impl, &all, code, &use, error);
+        else if (n > 2 && strcmp(name + n - 2, ".h") == 0)
+            sb_appendf(error, "//%%use: %s: a header needs impl=<the macro that turns on its implementation>", spec);
+        else if (strchr(name, '/') || (n > 3 && strcmp(name + n - 3, ".so") == 0))
+            ok = use_library(name, &use, error);
+        else
+            ok = use_system(name, &use, error);
+        free(all.items);
+        if (!ok) return false;
+        use.spec = copy(spec);
+        da_append(out, use);
+#else
+        (void)before; (void)out; (void)impl; (void)name;
+        sb_appendf(error, "//%%use: %s: //%%use: works only on Linux for now", spec);
+        return false;
+#endif
+    }
+    return true;
+}
+
 #ifndef _WIN32
 // The host processes (hjhost.c) that run statement cells: the first is our child, the others descend from
 // it. Started for the first statement cell, and again once all have ended.
 static struct { int commands, answers, out, err; } host = { -1, -1, -1, -1 };
 static String_Builder answers = {0}; // bytes from the answers pipe not used yet, kept NUL-terminated
+static char *host_uses;              // the libraries of //%use: lines that the host loaded, one per line
 static char host_path[1024];
 typedef enum { HOST_NONE, HOST_OK, HOST_ERROR, HOST_BACK, HOST_ENDED, HOST_GONE } Answer; // GONE: all have ended
 
@@ -386,7 +660,7 @@ static Answer host_answer(bool wait, String_Builder *payload)
         if (newline) sscanf(answers.items, "%31s %zu", tag, &length);
         if (newline && answers.count >= start + length) {
             payload->count = 0;
-            sb_append_buf(payload, answers.items + start, length);
+            if (length > 0) sb_append_buf(payload, answers.items + start, length);
             sb_append_null(payload);
             answers.count -= start + length;
             memmove(answers.items, answers.items + start + length, answers.count + 1); // with the NUL
@@ -640,15 +914,54 @@ static void describe_end(const char *how, String_Builder *error)
 // Runs function from library in the host, sending its output while it runs. Globals carry over from the
 // workspace; once the cell has run, the workspace before it is saved for the host's new checkpoint. On
 // failure (an error, a crash, an interrupt, exit()), error says why. ms: load, fork and run times.
+// The host loaded the libraries of //%use: lines when it started; when the definitions name others, it ends,
+// and the next statement cell starts a host that loads them.
+static void end_host_if_uses_changed(void)
+{
+    Uses all = {0};
+    active_uses(NULL, &all);
+    bool changed = host.commands >= 0 && strcmp(host_uses ? host_uses : "", paths_of(&all)) != 0;
+    free(all.items);
+    if (!changed) return;
+    close_host();
+    if (workspace.count > 0)
+        send_text("stderr", "(the libraries of //%use: lines changed: a new host process loads them, so globals start again from their initializers)\n");
+    clear_globals(&workspace);
+    clear_globals(&resets);
+    keep_saved(0);
+}
+
+// A new host loads the definitions' libraries first, so that every cell library finds them.
+static bool load_uses(String_Builder *error)
+{
+    Uses all = {0};
+    active_uses(NULL, &all);
+    free(host_uses);
+    host_uses = copy(paths_of(&all));
+    free(all.items);
+    if (!*host_uses) return true;
+    String_Builder payload = {0};
+    send_command("use", host_uses);
+    Answer a = host_answer(true, &payload);
+    if (a != HOST_OK) {
+        sb_appendf(error, "the host could not load the libraries of //%%use: lines: %s", a == HOST_ERROR ? payload.items : "it ended");
+        close_host();
+    }
+    sb_free(payload);
+    return a == HOST_OK;
+}
+
 static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
 {
     static Globals next = {0};
+    end_host_if_uses_changed();
     if (!host_ready()) {
         forget_workspace();
         if (!start_host()) {
             sb_appendf(error, "could not start the host process: %s", strerror(errno));
             return false;
         }
+        if (!load_uses(error)) return false;
     }
     String_Builder command = {0}, payload = {0};
     sb_appendf(&command, "%s\n%s\n", library, function);
@@ -795,9 +1108,24 @@ static void run_cell(const char *id, const char *code)
     interrupted = 0;
     String_Builder log = {0}, error = {0};
     double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
+    double use_ms = -1; // resolving the cell's //%use: lines; -1: it has none
     bool ok, retried = false, fell_back = false;
-    const char *built_with = NULL;
+    const char *built_with = NULL, *used = "";
+    Uses others = {0}, cell_uses = {0};
     choose_compiler(code);
+
+    // The libraries of the definitions' //%use: lines and of the cell's own, for every compiler call of the cell.
+    active_uses(id, &others);
+    bool uses_ok = true;
+    if (has_magic(code, "//%use:")) {
+        uses_ok = resolve_uses(code, &others, &cell_uses, &error);
+        use_ms = now_ms() - start;
+        used = use_summary(&cell_uses);
+        start = now_ms();
+    }
+    build_uses.count = 0;
+    add_uses(&build_uses, &others);
+    add_uses(&build_uses, &cell_uses);
 
     if (has_magic(code, "//%undo")) {
 #ifdef _WIN32
@@ -806,6 +1134,8 @@ static void run_cell(const char *id, const char *code)
 #else
         ok = undo(code, &error);
 #endif
+    } else if (!uses_ok) {
+        ok = false;
     } else {
         // The function's name shows in compiler messages, so it is the same in every library; the file
         // names differ, so that loading one never finds an older library still in memory.
@@ -837,9 +1167,17 @@ static void run_cell(const char *id, const char *code)
         } else if (log.count > 0) {
             send_frame("stderr", log.items, log.count); // warnings
         }
+        if (ok && built != CELL_DEFINITION && cell_uses.count > 0) {
+            ok = false;
+            sb_append_cstr(&error, "a //%use: line belongs in a definition cell, which keeps it for the cells after it");
+        }
         if (ok && built == CELL_DEFINITION) {
             bool again = find_def(id) != NULL;
-            set_def(id, code, fell_back);
+            set_def(id, code, fell_back, cell_uses);
+            cell_uses = (Uses){0};
+#ifndef _WIN32
+            end_host_if_uses_changed();
+#endif
 #ifdef __linux__
             if (again && workspace.count > 0) reset_globals_of(id);
 #else
@@ -857,9 +1195,14 @@ static void run_cell(const char *id, const char *code)
         }
     }
 
+    free(others.items);
+    free_uses(&cell_uses);
+    build_uses.count = 0;
     if (has_magic(code, "//%time")) {
         String_Builder line = {0};
-        sb_appendf(&line, "time: build %.1f ms", build_ms);
+        sb_append_cstr(&line, "time: ");
+        if (use_ms >= 0) sb_appendf(&line, "use %.1f ms%s%s", use_ms, used, uses_ok ? ", " : "");
+        if (uses_ok) sb_appendf(&line, "build %.1f ms", build_ms);
         if (built_with) sb_appendf(&line, " (%s%s)", retried ? "tcc, then " : "", built_with);
         const char *steps[3] = { "load", "fork", "run" };
         for (int i = 0; i < 3; i++)

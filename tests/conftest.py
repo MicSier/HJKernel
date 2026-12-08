@@ -219,7 +219,7 @@ def need(tool):
 
 def new_kernel(folder, argv, log=None, **env):
     """The bridge with a kernel. The kernel's scratch files go to folder, and CC is unset unless env sets it."""
-    full_env = dict(os.environ, TMPDIR=str(folder))
+    full_env = dict(os.environ, TMPDIR=str(folder), XDG_CACHE_HOME=os.path.join(folder, "cache"))  # //%use: builds
     full_env.pop("CC", None)
     full_env.update(env)
     return Kernel(argv, full_env, tempfile.mkdtemp(prefix="kernel", dir=folder), log)
@@ -301,7 +301,7 @@ def kernel_spec(tmp_path):
                 "env": {"CC": compiler} if compiler else {}}
         with open(os.path.join(folder, "kernels", "hjtest", "kernel.json"), "w") as f:
             json.dump(spec, f)
-        env = dict(os.environ, JUPYTER_PATH=folder, TMPDIR=str(tmp_path))
+        env = dict(os.environ, JUPYTER_PATH=folder, TMPDIR=str(tmp_path), XDG_CACHE_HOME=os.path.join(tmp_path, "cache"))
         env.pop("CC", None)
         return env
     return kernel_spec

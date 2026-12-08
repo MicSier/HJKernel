@@ -78,6 +78,23 @@ then starts a new host, with globals from their initializers.
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
 A line `//%time` in a cell prints how long it took to build (and with which compiler), load, fork and run.
+
+On Linux, a line `//%use: ...` in a definition cell names a library that is built once: every later cell
+links it, and the host loads it when it starts, so cells compile only notebook code.
+
+| Line | Library |
+| --- | --- |
+| `//%use: gmp` | a library of the system, `libgmp.so`, with the compiler flags pkg-config gives for it |
+| `//%use: build/libfoo.so` | a library built elsewhere |
+| `//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION` | a single-header library: its implementation, built once with `cc -O2` into `~/.cache/hjkernel/` (`$XDG_CACHE_HOME/hjkernel/`) and found there again by a hash of the header, the macro and the libraries listed before it |
+
+Paths are relative to the notebook's folder; a header is also looked for in the `-I` folders of
+`//%cflags:` lines. Cells include the header without the macro. A library comes after the libraries it
+needs, e.g. `//%use: gmp` before `//%use: cymcalc.h ...`. When the list changes, a new host process starts
+with the new libraries, so globals start again from their initializers, and the cell says so. Building
+and finding libraries prints nothing, so stored outputs do not depend on the cache; `//%time` shows the
+time and whether a library was built or taken from the cache. A changed header is built again; a file that
+the header includes is not watched.
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).
@@ -142,7 +159,8 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py` and RG's notebook |
+| [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`, and RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.
