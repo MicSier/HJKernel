@@ -120,6 +120,7 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 pip install jupyter_client nbclient pytest
 ./nob test                 # builds, then runs every test
 ./nob test -k undo         # arguments after "test" go to pytest: here only the tests named *undo*
+./nob test --sanitize      # the same tests against a build with AddressSanitizer and UBSan
 ```
 
 The tests start HJNKernel with the echo kernel and with the C kernel and talk to them the way Jupyter
@@ -134,7 +135,18 @@ A test that needs something missing is skipped, and the summary at the end gives
 the PATH, or no [RG](https://github.com/MicSier/RG) checkout next to this repository (`RG_DIR` names
 another). The RG test reads the notebook as committed in RG, so outputs saved while trying it in
 JupyterLab do not count. `PYTHON` chooses the Python that runs pytest, and `HJ_BUILD` a build directory
-other than `build/`. CI runs the tests on every pull request.
+other than `build/`.
+
+`--sanitize` builds the bridge, `ckernel` and `hjhost` with AddressSanitizer and UndefinedBehaviorSanitizer
+into `build/sanitize/` and runs the tests against them. A memory error or undefined behaviour in HJKernel's
+own code ends the process with a report, so a test fails. AddressSanitizer also writes its reports, leaks
+found when a process exits included, to `build/sanitize/report.*`, and any such file fails the run. Cells themselves are not instrumented, and their crashes stay plain
+signals. `HJ_WERROR=1` makes compiler warnings in HJKernel's own files errors.
+
+CI runs the tests on every pull request in four jobs: `ubuntu` (Ubuntu 24.04, TinyCC 0.9.27), `arch` (an
+Arch Linux container with Arch's current gcc, glibc and TinyCC), `no-tcc` (every cell built with `cc`) and
+`sanitize`. Each prints its compiler, glibc, TinyCC and Python versions first, and builds with
+`HJ_WERROR=1`.
 
 `python tests/bench.py NOTEBOOK` runs a notebook through the installed kernel and times every cell; see
 [docs/arch.md](docs/arch.md#timing-a-notebook).

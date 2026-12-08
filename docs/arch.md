@@ -37,6 +37,7 @@ cd ~/src/HJKernel
 git fetch origin && git checkout <branch>
 ./nob && ./nob install          # rebuild and re-register the kernel
 ./nob test                      # automated tests; ./nob test -k undo runs only the undo tests
+./nob test --sanitize           # the same with AddressSanitizer and UBSan, when C code changed
 jupyter lab                     # in open notebooks: Kernel > Restart Kernel
 ```
 

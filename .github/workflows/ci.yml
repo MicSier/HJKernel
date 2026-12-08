@@ -66,7 +66,7 @@ jobs:
       - name: Show tool versions
         run: |
           cc --version | head -n 1
-          ldd --version | head -n 1
+          getconf GNU_LIBC_VERSION
           tcc -v || echo "no tcc"
           python --version
 
@@ -101,7 +101,7 @@ jobs:
       - name: Show tool versions
         run: |
           cc --version | head -n 1
-          ldd --version | head -n 1
+          getconf GNU_LIBC_VERSION
           tcc -v
           /venv/bin/python --version
 
