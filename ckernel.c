@@ -72,6 +72,7 @@ static String_Builder scope_log = {0}; // what it said when the cell did not com
 static volatile sig_atomic_t interrupted; // an interrupt came during the cell (POSIX)
 static Uses build_uses = {0};         // the libraries the build in progress uses: the definitions' and the cell's
 static char include_dir[1024];        // include/ next to us, with hj.h, which every build finds
+static char hj_library[4096];         // libhj.so next to us, hj.h's implementation, which every cell links ("": none)
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -289,7 +290,7 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
 #if defined(_MSC_VER) && !defined(__clang__)
     cmd_append(&cmd, "cl.exe", "/nologo", src, "/I", include_dir);
     append_flags(&cmd, "//%cflags:");
-    if (exe) cmd_append(&cmd, temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir));
+    if (exe) cmd_append(&cmd, "/DHJ_IMPLEMENTATION", temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir)); // no libhj on Windows
     else     cmd_append(&cmd, "/Zs");
 #else
     bool tcc = is_tcc(build_cc);
@@ -312,6 +313,14 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
         cmd_append(&cmd, path);
         if (!build_uses.items[i].system) cmd_append(&cmd, temp_sprintf("-Wl,-rpath=%.*s", (int)(slash - path), path));
     }
+#ifdef _WIN32
+    if (kind == PROGRAM) cmd_append(&cmd, "-DHJ_IMPLEMENTATION"); // no libhj on Windows: the program carries it
+#else
+    if ((kind == LIBRARY || kind == PROGRAM) && *hj_library) {
+        const char *slash = strrchr(hj_library, '/');
+        cmd_append(&cmd, hj_library, temp_sprintf("-Wl,-rpath=%.*s", (int)(slash - hj_library), hj_library));
+    }
+#endif
     if (kind == LIBRARY || kind == PROGRAM) append_flags(&cmd, "//%ldflags:");
     const char *out = temp_sprintf("%s/cc.out", dir), *err = temp_sprintf("%s/cc.err", dir);
     failures.count = 0;
@@ -1276,6 +1285,9 @@ int main(int argc, char **argv)
     const char *last = strrchr(argv[0], '/'); // ./nob copies hj.h to include/ next to us
     if (!last) last = strrchr(argv[0], '\\');
     snprintf(include_dir, sizeof(include_dir), "%.*sinclude", last ? (int)(last - argv[0] + 1) : 0, argv[0]);
+#ifndef _WIN32
+    if (!realpath(temp_sprintf("%.*slibhj.so", last ? (int)(last - argv[0] + 1) : 0, argv[0]), hj_library)) hj_library[0] = '\0';
+#endif
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);  // frames are binary: no \r\n translation
     _setmode(_fileno(stdout), _O_BINARY);
