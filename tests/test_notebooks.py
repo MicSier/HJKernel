@@ -65,6 +65,15 @@ def test_bench_finds_a_failing_cell(bench):
     assert "ERROR" in r.stdout
 
 
+@pytest.mark.posix
+@pytest.mark.parametrize("name", ["display", "animation"])
+def test_examples_reproduce_their_outputs(bench, compiler, name):
+    """animation.ipynb stores one picture, which 50 updates of an area redrew while it ran."""
+    nb = nbformat.read(os.path.join(HERE, "..", "examples", f"{name}.ipynb"), as_version=4)
+    r, _ = bench(nb, "-n", "1", compiler=compiler)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 @pytest.fixture
 def rg_notebook():
     """RG's notebook (github.com/MicSier/RG next to this repository, or at $RG_DIR) as committed, so that

@@ -15,3 +15,5 @@ build/
 # python trash
 __pycache__/
 .pytest_cache/
+# hj.h output outside the kernel
+hj_out/

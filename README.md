@@ -107,26 +107,50 @@ See [examples/hello_c.ipynb](examples/hello_c.ipynb).
 
 ### Rich output: `hj.h`
 
-[include/hj.h](include/hj.h) is a single header that shows Markdown, LaTeX, HTML, SVG or data of any MIME
-type under the cell, in order with what the cell prints. Cell builds find it without a `-I` flag:
+[include/hj.h](include/hj.h) shows Markdown, LaTeX, HTML, SVG, PNG or data of any MIME type under the cell,
+in order with what the cell prints. Cell builds find it without a `-I` flag:
 
 ```c
-#include <hj.h>                                       // a definition cell
+#include <hj.h>                                       // a definition cell (hj.h includes <stdio.h>)
 
 hj_markdown("# Results\n*italic* and **bold**");      // statement cells
 hj_latex("$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$");
 hj_html("<table><tr><td>a</td><td>b</td></tr></table>");
 hj_svg("<svg width='120' height='120' xmlns='http://www.w3.org/2000/svg'><circle cx='60' cy='60' r='50' fill='teal'/></svg>");
+hj_png(rgba, width, height);                          // 8-bit RGBA pixels, row by row from the top
 hj_text("plain text");
 hj_display("application/json", json, strlen(json));  // any MIME type; text and JSON as they are, others in base64
 ```
 
+An **area** is one output that redraws in place, for pictures that change while a cell runs: after
+`hj_display_update(&area)` the next item replaces what the area shows. The area appears where its first item
+is shown, and an area kept in a global can be updated from a later cell too. A saved notebook keeps the last
+picture. [examples/animation.ipynb](examples/animation.ipynb) redraws a solution of the heat equation 50 times:
+
+```c
+hj_area chart = hj_display_open();
+for (int frame = 1; frame <= 50; frame++) {
+    ...                                               // 50 time steps
+    hj_display_update(&chart);
+    hj_svg(svg);
+}
+```
+
+Cells only include `hj.h`, which declares the functions: `./nob` builds their implementation once into
+`build/libhj.so`, which every cell links, so including `hj.h` costs a cell nothing. PNG encoding is
+[stb_image_write](https://github.com/nothings/stb)'s, in
+[include/hj_stb_image_write.h](include/hj_stb_image_write.h) with every name prefixed `hj__`, so a notebook can
+include its own copy of stb too.
+
 The host gives each cell two extra pipes, named in `HJ_DISPLAY="5 6"`: hj.h flushes stdout and stderr,
 writes the item to the first and waits for the kernel's acknowledgement on the second, so an item always
 comes after what was printed before it. Programs a cell starts inherit the pipes, so their items show too.
-Elsewhere (a program cell, or an application built with `-I path/to/HJKernel/include`) each item goes to a
-new file `hj_out/<n>.<ext>` in the working directory and its path is printed; `hj_text()` prints its text.
-Show items from one thread at a time. (On Windows, where cells run as programs, items go to files for now.)
+Elsewhere (a program cell, or an application) each item goes to a new file `hj_out/<n>.<ext>` in the
+working directory and its path is printed; `hj_text()` prints its text, and an area is one file that its
+items rewrite. An application builds [include/hj.c](include/hj.c) with its own files
+(`cc -I path/to/HJKernel/include app.c path/to/HJKernel/include/hj.c`), or defines `HJ_IMPLEMENTATION` in
+one of them before including `hj.h`. Show items from one thread at a time. (On Windows, where cells run as
+programs, items go to files for now.)
 
 ## Building
 
@@ -136,7 +160,7 @@ With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
 
 ```bash
 cc -o nob nob.c    # once; with MSVC: cl nob.c
-./nob              # builds build/HJNKernel, build/ckernel and build/hjhost, and copies include/hj.h to build/include/
+./nob              # builds build/HJNKernel, build/ckernel, build/hjhost and build/libhj.so, and copies hj.h to build/include/
 ./nob install      # ...and registers the C kernel with Jupyter
 ./nob test         # ...and runs the tests (see Tests below)
 ```
@@ -188,9 +212,9 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
-| [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, crashes and undo, silent cells, program cells and applications writing `hj_out/`, display ids |
+| [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`, and RG's notebook as committed and with `//%use:` lines |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb` and `examples/animation.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.

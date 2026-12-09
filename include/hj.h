@@ -1,15 +1,30 @@
-// hj.h: rich output from C for HJKernel notebooks: Markdown, LaTeX, HTML, SVG, or any MIME type.
-// A single header whose functions are all static, so any cell may include it; HJKernel's cell builds
-// find it without a -I flag.
+// hj.h: rich output from C for HJKernel notebooks: Markdown, LaTeX, HTML, SVG, PNG, or any MIME type.
 //
 //     hj_markdown("# Results\n*italic* and **bold**");
 //     hj_latex("$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$");
 //     hj_svg("<svg ...>...</svg>");
+//     hj_png(rgba, width, height);
 //     hj_display("application/json", "{\"a\": 1}", 8);
 //
-// In a notebook each call shows one item under the cell, in order with printf() output. Elsewhere, in an
-// application build or a program cell, each item goes to a new file hj_out/<n>.<ext> and its path is printed;
-// hj_text() prints its text instead.
+// In a notebook each call shows one item under the cell, in order with printf() output. Cells only include
+// hj.h: its implementation is built once, into libhj.so next to the kernel, which every cell links.
+//
+// Elsewhere, in an application, each item goes to a new file hj_out/<n>.<ext> and its path is printed;
+// hj_text() prints its text instead. Build hj.c (next to hj.h) with the application, or define
+// HJ_IMPLEMENTATION in one of its files before including hj.h. hj_png() uses hj_stb_image_write.h, a copy
+// of stb_image_write.h, next to hj.h too.
+//
+// An area is a place under the cell that redraws in place, for output that changes while the cell runs:
+//
+//     hj_area plot = hj_display_open();
+//     for (int step = 0; step < 50; step++) {
+//         ...
+//         hj_display_update(&plot); // the next item replaces what plot shows
+//         hj_svg(svg);
+//     }
+//
+// The first item put into an area appears where it is shown, as any item does; later ones replace it. An
+// area kept in a global can be updated from a later cell too. In an application, an area is one file.
 //
 // Inside the kernel, the host passes two file descriptors in HJ_DISPLAY="<display> <ack>". An item goes
 // to the first as a frame "display <length> <token>\n<JSON>", the JSON being the content of Jupyter's
@@ -20,30 +35,66 @@
 #define HJ_H
 
 #include <stddef.h>
+#include <stdio.h> // items come in order with printf() output, so cells that show items usually print too
 
-static inline void hj_display(const char *mime, const void *data, size_t size); // the data of one MIME type
-static inline void hj_text(const char *text);         // text/plain
-static inline void hj_markdown(const char *markdown); // text/markdown
-static inline void hj_latex(const char *latex);       // text/latex, typeset by MathJax: "$...$" or "$$...$$"
-static inline void hj_html(const char *html);         // text/html
-static inline void hj_svg(const char *svg);           // image/svg+xml
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void hj_display(const char *mime, const void *data, size_t size); // the data of one MIME type
+void hj_text(const char *text);         // text/plain
+void hj_markdown(const char *markdown); // text/markdown
+void hj_latex(const char *latex);       // text/latex, typeset by MathJax: "$...$" or "$$...$$"
+void hj_html(const char *html);         // text/html
+void hj_svg(const char *svg);           // image/svg+xml
+void hj_png(const unsigned char *rgba, int width, int height); // image/png of 8-bit RGBA pixels, row by row from the top
+
+typedef struct { char id[80], file[64]; } hj_area; // a place under the cell that redraws in place
+hj_area hj_display_open(void);          // a new area; it shows nothing until an item goes into it
+void hj_display_update(hj_area *area);  // the next item replaces what the area shows
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // HJ_H
+
+#if defined(HJ_IMPLEMENTATION) && !defined(HJ_IMPLEMENTED)
+#define HJ_IMPLEMENTED
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #  include <direct.h>
 #  define hj__mkdir(path) _mkdir(path)
+#  define hj__pid() 0L
 #else
 #  include <sys/stat.h>
 #  include <unistd.h>
 #  define hj__mkdir(path) mkdir(path, 0777)
+#  define hj__pid() (long)getpid()
+#endif
+
+// PNG encoding: stb_image_write's, all static, with no file functions of its own.
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define HJ__STB_IMAGE_WRITE_STATIC
+#define HJ__STBIWDEF static inline
+#define HJ__STBI_WRITE_NO_STDIO
+#define HJ__STB_IMAGE_WRITE_IMPLEMENTATION
+#include "hj_stb_image_write.h"
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic pop
 #endif
 
 typedef struct { char *data; size_t size, capacity; } hj__buf;
 
-static inline void hj__put(hj__buf *b, const void *data, size_t size)
+static void hj__put(hj__buf *b, const void *data, size_t size)
 {
     if (b->size + size + 1 > b->capacity) {
         b->capacity = (b->size + size + 1) * 2;
@@ -55,10 +106,10 @@ static inline void hj__put(hj__buf *b, const void *data, size_t size)
     b->data[b->size] = '\0';
 }
 
-static inline void hj__puts(hj__buf *b, const char *s) { hj__put(b, s, strlen(s)); }
+static void hj__puts(hj__buf *b, const char *s) { hj__put(b, s, strlen(s)); }
 
 // A JSON string with the bytes as they are, only quotes, backslashes and control characters escaped.
-static inline void hj__string(hj__buf *b, const char *s, size_t size)
+static void hj__string(hj__buf *b, const char *s, size_t size)
 {
     hj__puts(b, "\"");
     for (size_t i = 0; i < size; i++) {
@@ -72,7 +123,7 @@ static inline void hj__string(hj__buf *b, const char *s, size_t size)
     hj__puts(b, "\"");
 }
 
-static inline void hj__base64(hj__buf *b, const unsigned char *p, size_t size)
+static void hj__base64(hj__buf *b, const unsigned char *p, size_t size)
 {
     static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     hj__puts(b, "\"");
@@ -85,21 +136,21 @@ static inline void hj__base64(hj__buf *b, const unsigned char *p, size_t size)
 }
 
 // How Jupyter carries a MIME type: JSON as it is, text as a string, anything else in base64.
-static inline int hj__is_json(const char *mime)
+static int hj__is_json(const char *mime)
 {
     size_t n = strlen(mime);
     return strcmp(mime, "application/json") == 0 || (n > 5 && strcmp(mime + n - 5, "+json") == 0);
 }
 
-static inline int hj__is_text(const char *mime)
+static int hj__is_text(const char *mime)
 {
     size_t n = strlen(mime);
     return strncmp(mime, "text/", 5) == 0 || strcmp(mime, "application/javascript") == 0 || (n > 4 && strcmp(mime + n - 4, "+xml") == 0);
 }
 
-static inline void hj__write_all(int fd, const char *data, size_t size)
-{
 #ifndef _WIN32
+static void hj__write_all(int fd, const char *data, size_t size)
+{
     while (size > 0) {
         ssize_t n = write(fd, data, size);
         if (n < 0 && errno == EINTR) continue;
@@ -107,23 +158,19 @@ static inline void hj__write_all(int fd, const char *data, size_t size)
         data += n;
         size -= (size_t)n;
     }
-#else
-    (void)fd; (void)data; (void)size;
-#endif
 }
+#endif
 
 // Sends the display_data content to the notebook and waits until it is shown; 0 outside the kernel.
-static inline int hj__send(const char *json, size_t size)
+static int hj__send(const char *json, size_t size)
 {
 #ifndef _WIN32
     int display = -1, ack = -1;
     const char *fds = getenv("HJ_DISPLAY");
     if (!fds || sscanf(fds, "%d %d", &display, &ack) != 2) return 0;
-    // Each cell runs in a new process, and each cell's library has its own count: a token names all three.
-    static unsigned long count = 0;
-    char header[128], token[80], line[80];
-    count++;
-    snprintf(token, sizeof token, "%ld.%p.%lu", (long)getpid(), (void *)&count, count);
+    static unsigned long count = 0; // each cell runs in a new process
+    char header[128], token[64], line[64];
+    snprintf(token, sizeof token, "%ld.%lu", hj__pid(), ++count);
     snprintf(header, sizeof header, "display %zu %s\n", size, token);
     fflush(stdout); // what the cell printed before comes before the item
     fflush(stderr);
@@ -147,31 +194,45 @@ static inline int hj__send(const char *json, size_t size)
 #endif
 }
 
-// Outside the kernel: the item as a new file hj_out/<n>.<ext>, the first number not yet used.
-static inline void hj__to_file(const char *mime, const void *data, size_t size)
+static hj_area *hj__next_area; // the area hj_display_update() named for the next item, or NULL
+
+// Outside the kernel: the item as a new file hj_out/<n>.<ext>, the first number not yet used, and its path
+// printed; an area's later items of the same type rewrite its file instead.
+static void hj__to_file(const char *mime, const void *data, size_t size, hj_area *area)
 {
     const char *ext = strcmp(mime, "text/markdown") == 0 ? ".md" : strcmp(mime, "text/latex") == 0 ? ".tex"
                     : strcmp(mime, "text/html") == 0 ? ".html" : strcmp(mime, "image/svg+xml") == 0 ? ".svg"
                     : strcmp(mime, "image/png") == 0 ? ".png" : hj__is_json(mime) ? ".json"
                     : hj__is_text(mime) ? ".txt" : ".bin";
     char path[64];
-    hj__mkdir("hj_out");
-    for (unsigned n = 1;; n++) {
-        snprintf(path, sizeof path, "hj_out/%u%s", n, ext);
-        FILE *f = fopen(path, "rb");
-        if (!f) break;
-        fclose(f);
+    size_t n = area ? strlen(area->file) : 0, e = strlen(ext);
+    int again = n > e && strcmp(area->file + n - e, ext) == 0;
+    if (again) {
+        memcpy(path, area->file, n + 1);
+    } else {
+        hj__mkdir("hj_out");
+        for (unsigned i = 1;; i++) {
+            snprintf(path, sizeof path, "hj_out/%u%s", i, ext);
+            FILE *f = fopen(path, "rb");
+            if (!f) break;
+            fclose(f);
+        }
     }
     FILE *f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "hj.h: cannot write %s\n", path); return; }
     fwrite(data, 1, size, f);
     fclose(f);
+    if (again) return;
     printf("%s\n", path);
+    if (area) memcpy(area->file, path, strlen(path) + 1);
 }
 
-// One item: data of one MIME type, and text/plain beside it when plain is not NULL.
-static inline void hj__show(const char *mime, const void *data, size_t size, const char *plain)
+// One item: data of one MIME type, and text/plain beside it when plain is not NULL; it goes into the area
+// hj_display_update() named, if any. Outside the kernel, text/plain is printed.
+static void hj__show(const char *mime, const void *data, size_t size, const char *plain)
 {
+    hj_area *area = hj__next_area;
+    hj__next_area = NULL;
     hj__buf b = { NULL, 0, 0 };
     hj__puts(&b, "{\"data\": {");
     hj__string(&b, mime, strlen(mime));
@@ -183,25 +244,54 @@ static inline void hj__show(const char *mime, const void *data, size_t size, con
         hj__puts(&b, ", \"text/plain\": ");
         hj__string(&b, plain, strlen(plain));
     }
-    hj__puts(&b, "}, \"metadata\": {}}");
-    if (!hj__send(b.data, b.size)) hj__to_file(mime, data, size);
+    hj__puts(&b, "}, \"metadata\": {}");
+    if (area) {
+        hj__puts(&b, ", \"transient\": {\"display_id\": ");
+        hj__string(&b, area->id, strlen(area->id));
+        hj__puts(&b, "}");
+    }
+    hj__puts(&b, "}");
+    if (hj__send(b.data, b.size)) {
+    } else if (strcmp(mime, "text/plain") == 0) {
+        fwrite(data, 1, size, stdout);
+        putchar('\n');
+    } else {
+        hj__to_file(mime, data, size, area);
+    }
     free(b.data);
 }
 
-static inline void hj_display(const char *mime, const void *data, size_t size) { hj__show(mime, data, size, NULL); }
-static inline void hj_markdown(const char *markdown) { hj__show("text/markdown", markdown, strlen(markdown), markdown); }
-static inline void hj_latex(const char *latex) { hj__show("text/latex", latex, strlen(latex), latex); }
-static inline void hj_html(const char *html) { hj__show("text/html", html, strlen(html), NULL); }
-static inline void hj_svg(const char *svg) { hj__show("image/svg+xml", svg, strlen(svg), NULL); }
+void hj_display(const char *mime, const void *data, size_t size) { hj__show(mime, data, size, NULL); }
+void hj_text(const char *text) { hj__show("text/plain", text, strlen(text), NULL); }
+void hj_markdown(const char *markdown) { hj__show("text/markdown", markdown, strlen(markdown), markdown); }
+void hj_latex(const char *latex) { hj__show("text/latex", latex, strlen(latex), latex); }
+void hj_html(const char *html) { hj__show("text/html", html, strlen(html), NULL); }
+void hj_svg(const char *svg) { hj__show("image/svg+xml", svg, strlen(svg), NULL); }
 
-static inline void hj_text(const char *text)
+static void hj__png_out(void *context, void *data, int size) { hj__put((hj__buf *)context, data, (size_t)size); }
+
+void hj_png(const unsigned char *rgba, int width, int height)
 {
-    hj__buf b = { NULL, 0, 0 };
-    hj__puts(&b, "{\"data\": {\"text/plain\": ");
-    hj__string(&b, text, strlen(text));
-    hj__puts(&b, "}, \"metadata\": {}}");
-    if (!hj__send(b.data, b.size)) printf("%s\n", text);
-    free(b.data);
+    hj__buf png = { NULL, 0, 0 };
+    if (width > 0 && height > 0 && hj__stbi_write_png_to_func(hj__png_out, &png, width, height, 4, rgba, width * 4)) {
+        hj__show("image/png", png.data, png.size, NULL);
+    } else {
+        hj__next_area = NULL;
+        fprintf(stderr, "hj_png: cannot encode a %dx%d image\n", width, height);
+    }
+    free(png.data);
 }
 
-#endif // HJ_H
+hj_area hj_display_open(void)
+{
+    // Unique in the session and after a restart, since Jupyter redraws every output that has the id.
+    static unsigned long count = 0;
+    hj_area area;
+    snprintf(area.id, sizeof area.id, "hj-%lx-%ld-%lu", (unsigned long)time(NULL), hj__pid(), ++count);
+    area.file[0] = '\0';
+    return area;
+}
+
+void hj_display_update(hj_area *area) { hj__next_area = area; }
+
+#endif // HJ_IMPLEMENTATION
