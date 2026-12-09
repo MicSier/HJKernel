@@ -136,8 +136,8 @@ for (int frame = 1; frame <= 50; frame++) {
 }
 ```
 
-Cells only include `hj.h`, which declares the functions: `./nob` builds their implementation once into
-`build/libhj.so`, which every cell links, so including `hj.h` costs a cell nothing. PNG encoding is
+Cells only include `hj.h` (and `hj_plot.h`), which declare the functions: `./nob` builds their
+implementation once into `build/libhj.so`, which every cell links, so including them costs a cell nothing. PNG encoding is
 [stb_image_write](https://github.com/nothings/stb)'s, in
 [include/hj_stb_image_write.h](include/hj_stb_image_write.h) with every name prefixed `hj__`, so a notebook can
 include its own copy of stb too.
@@ -148,9 +148,46 @@ comes after what was printed before it. Programs a cell starts inherit the pipes
 Elsewhere (a program cell, or an application) each item goes to a new file `hj_out/<n>.<ext>` in the
 working directory and its path is printed; `hj_text()` prints its text, and an area is one file that its
 items rewrite. An application builds [include/hj.c](include/hj.c) with its own files
-(`cc -I path/to/HJKernel/include app.c path/to/HJKernel/include/hj.c`), or defines `HJ_IMPLEMENTATION` in
+(`cc -I path/to/HJKernel/include app.c path/to/HJKernel/include/hj.c -lm`), or defines `HJ_IMPLEMENTATION` in
 one of them before including `hj.h`. Show items from one thread at a time. (On Windows, where cells run as
 programs, items go to files for now.)
+
+### Plots: `hj_plot.h`
+
+[include/hj_plot.h](include/hj_plot.h) draws figures as SVG and shows them with `hj_svg()`;
+[examples/plots.ipynb](examples/plots.ipynb) is a gallery of its features.
+
+```c
+#include <hj_plot.h>                                  // a definition cell
+#include <math.h>
+
+hj_axes *ax = hj_axes_new();                          // a figure with one axes, 640 x 400 pixels
+hj_fplot(ax, sin, 0, 10, "sin x");                    // a function, sampled where it bends
+hj_line(ax, n, x, y, "data");                         // points joined by lines (x NULL: 0, 1, 2, ...)
+hj_scatter(ax, n, x, y, "measured");                  // points as dots
+hj_style(ax, "stroke-dasharray: 6 3");               // SVG style for the series just added
+hj_title(ax, "Title"); hj_xlabel(ax, "t (s)"); hj_ylabel(ax, "B_{λ} (W m^{−3})");
+hj_show(ax);                                          // one item under the cell; frees the figure
+```
+
+- **Functions:** `hj_fplot()` takes `double f(double)`; `hj_fplot_with()` takes `double f(double, void *)`
+  and a pointer for parameters. 128 equal steps are halved while the curve bends within them, up to ten
+  times, which finds poles (the line breaks there and the y limits stay clear of the spikes) and the edges
+  of a function's domain.
+- **Axes:** limits follow the data unless `hj_xlim()`/`hj_ylim()` set them. Ticks fall on 1, 2 or 5 times a
+  power of ten, and labels too large or small to read share a factor ×10ⁿ at the end of the axis.
+  `hj_xlog()`/`hj_ylog()` make an axis logarithmic (call `hj_xlog()` before `hj_fplot()`).
+- **Text:** titles, axis labels and legend entries take `^{...}` and `_{...}` for superscripts and
+  subscripts. A legend appears when a series has a label, in the corner that hides the least of the data,
+  or where `hj_legend()` says.
+- **Figures:** `hj_figure_new(rows, cols)` makes a grid, `hj_figure_axes()` reaches each axes, and axes in a
+  column or row line up. `hj_size()`/`hj_figure_size()` set the size, `hj_figure_show()` shows a grid, and
+  `hj_figure_svg()` returns the SVG text, to save to a file. A figure is one item, so
+  `hj_display_update()` before `hj_show()` redraws an area.
+
+The same figure gives the same SVG text on every machine, so `tests/test_plot.py` compares the figures of
+[tests/plots/figures.c](tests/plots/figures.c) with the files stored beside it; after a deliberate change,
+`HJ_UPDATE_PLOTS=1 ./nob test -k plot` rewrites them.
 
 ## Building
 
@@ -213,8 +250,9 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
+| [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner, the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb` and `examples/animation.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb` and `plots.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.

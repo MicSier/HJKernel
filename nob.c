@@ -48,6 +48,7 @@ static bool copy_headers(const char *dir)
 {
     const char *include = temp_sprintf("%sinclude", dir);
     return mkdir_if_not_exists(include) && copy_file("include/hj.h", temp_sprintf("%s/hj.h", include))
+        && copy_file("include/hj_plot.h", temp_sprintf("%s/hj_plot.h", include))
         && copy_file("include/hj_stb_image_write.h", temp_sprintf("%s/hj_stb_image_write.h", include));
 }
 
@@ -82,14 +83,14 @@ static bool build(Cmd *cmd, const char *dir, bool sanitize)
     if (!cmd_run(cmd)) return false;
     // hj.h's implementation, which every cell links. Cells are not built with the sanitizers, so neither
     // is it: tests/test_display.py builds it into a sanitized program instead.
-    cmd_append(cmd, "cc", "-O2", "-shared", "-fPIC");
+    cmd_append(cmd, "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC"); // the same figures on every machine
     own_flags(cmd, false);
 #    ifdef __APPLE__
     cmd_append(cmd, "-Wl,-install_name,@rpath/libhj.so");
 #    else
     cmd_append(cmd, "-Wl,-soname,libhj.so");
 #    endif
-    cmd_append(cmd, "-o", temp_sprintf("%slibhj.so", dir), "include/hj.c");
+    cmd_append(cmd, "-o", temp_sprintf("%slibhj.so", dir), "include/hj.c", "-lm");
     if (!cmd_run(cmd)) return false;
 #  endif
     return true;

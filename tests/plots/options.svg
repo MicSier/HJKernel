@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300" font-family="sans-serif" font-size="12" fill="#222">
+<rect width="100%" height="100%" fill="white"/>
+<path class="line" fill="none" stroke="#0077bb" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" style="stroke: #444; stroke-width: 1" d="M57.45 247.8L84.49 169.2L111.54 221.6M165.63 143L192.68 195.4L219.72 116.8M273.82 169.2L300.86 90.6L327.91 143L354.95 64.4"/>
+<g class="dots" fill="#ee7733"><circle cx="57.45" cy="247.8" r="3"/><circle cx="84.49" cy="169.2" r="3"/><circle cx="111.54" cy="221.6" r="3"/><circle cx="165.63" cy="143" r="3"/><circle cx="192.68" cy="195.4" r="3"/><circle cx="219.72" cy="116.8" r="3"/><circle cx="273.82" cy="169.2" r="3"/><circle cx="300.86" cy="90.6" r="3"/><circle cx="327.91" cy="143" r="3"/><circle cx="354.95" cy="64.4" r="3"/></g>
+<rect x="30.4" y="12" width="351.6" height="262" fill="none" stroke="#222" class="frame"/>
+<path stroke="#222" stroke-width="0.8" d="M57.45 274v-6M57.45 12v6M84.49 274v-3M84.49 12v3M111.54 274v-3M111.54 12v3M138.58 274v-3M138.58 12v3M165.63 274v-3M165.63 12v3M192.68 274v-6M192.68 12v6M219.72 274v-3M219.72 12v3M246.77 274v-3M246.77 12v3M273.82 274v-3M273.82 12v3M300.86 274v-3M300.86 12v3M327.91 274v-6M327.91 12v6M354.95 274v-3M354.95 12v3M30.4 260.9h3M382 260.9h-3M30.4 247.8h3M382 247.8h-3M30.4 234.7h3M382 234.7h-3M30.4 221.6h6M382 221.6h-6M30.4 208.5h3M382 208.5h-3M30.4 195.4h3M382 195.4h-3M30.4 182.3h3M382 182.3h-3M30.4 169.2h6M382 169.2h-6M30.4 156.1h3M382 156.1h-3M30.4 143h3M382 143h-3M30.4 129.9h3M382 129.9h-3M30.4 116.8h6M382 116.8h-6M30.4 103.7h3M382 103.7h-3M30.4 90.6h3M382 90.6h-3M30.4 77.5h3M382 77.5h-3M30.4 64.4h6M382 64.4h-6M30.4 51.3h3M382 51.3h-3M30.4 38.2h3M382 38.2h-3M30.4 25.1h3M382 25.1h-3"/>
+<g class="x-ticks" text-anchor="middle">
+<text x="57.45" y="292">0</text>
+<text x="192.68" y="292">5</text>
+<text x="327.91" y="292">10</text>
+</g>
+<g class="y-ticks" text-anchor="end">
+<text x="24.4" y="278.2">0</text>
+<text x="24.4" y="225.8">2</text>
+<text x="24.4" y="173.4">4</text>
+<text x="24.4" y="121">6</text>
+<text x="24.4" y="68.6">8</text>
+<text x="24.4" y="16.2">10</text>
+</g>
+<g class="legend">
+<rect x="263.2" y="242" width="110.8" height="24" fill="white" fill-opacity="0.85" stroke="#bbb" stroke-width="0.75"/>
+<path fill="none" stroke="#0077bb" stroke-width="1.75" stroke-linecap="round" style="stroke: #444; stroke-width: 1" d="M271.2 254h24"/>
+<text x="301.2" y="258.2">with gaps</text>
+</g>
+</svg>

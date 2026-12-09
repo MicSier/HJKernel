@@ -66,7 +66,7 @@ def test_bench_finds_a_failing_cell(bench):
 
 
 @pytest.mark.posix
-@pytest.mark.parametrize("name", ["display", "animation"])
+@pytest.mark.parametrize("name", ["display", "animation", "plots"])
 def test_examples_reproduce_their_outputs(bench, compiler, name):
     """animation.ipynb stores one picture, which 50 updates of an area redrew while it ran."""
     nb = nbformat.read(os.path.join(HERE, "..", "examples", f"{name}.ipynb"), as_version=4)

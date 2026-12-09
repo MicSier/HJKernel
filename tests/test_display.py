@@ -259,7 +259,7 @@ def build_program(folder, body, compiler="cc", flags=()):
     exe = os.path.join(folder, "show")
     language = ["-x", "c++"] if compiler == "c++" else []
     subprocess.run([compiler, *flags, "-I", INCLUDE, "-o", exe, *language, write_program(folder, body),
-                    os.path.join(INCLUDE, "hj.c")], check=True)
+                    os.path.join(INCLUDE, "hj.c"), "-lm"], check=True)
     return exe
 
 
