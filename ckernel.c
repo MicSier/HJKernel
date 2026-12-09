@@ -20,6 +20,8 @@
 // linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
 // A line "//%time" in a cell prints how long it took to build, load, fork and run. Lines "//%use: ..." in
 // a definition name libraries built once, which every later build links and the host loads (see Dependencies).
+// A line "//%plot: interactive" in a definition or the cell builds with HJ_PLOT_INTERACTIVE, so that the
+// figures include/hj_plot.h shows carry Vega-Lite as well as SVG.
 #define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
@@ -251,6 +253,24 @@ static bool has_magic(const char *code, const char *magic)
     return false;
 }
 
+// The values of "//%plot:" lines in code: only "interactive" so far. False, with a message, for another.
+static bool plot_lines(String_View code, bool *interactive, String_Builder *error)
+{
+    String_View magic = sv_from_cstr("//%plot:");
+    *interactive = false;
+    while (code.count > 0) {
+        String_View line = sv_trim(sv_chop_by_delim(&code, '\n'));
+        if (!sv_starts_with(line, magic)) continue;
+        line = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
+        if (!sv_eq(line, sv_from_cstr("interactive"))) {
+            if (error) sb_appendf(error, "//%%plot: " SV_Fmt ": the only option is interactive", SV_Arg(line));
+            return false;
+        }
+        *interactive = true;
+    }
+    return true;
+}
+
 // Adds the flags from every "<magic> flag flag ..." line of the source, e.g. "//%ldflags: -lgmp".
 static void append_flags(Cmd *cmd, const char *magic)
 {
@@ -288,14 +308,17 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     const char *exe = kind == CHECK ? NULL : target;
     Cmd cmd = {0};
 #if defined(_MSC_VER) && !defined(__clang__)
+    bool interactive;
     cmd_append(&cmd, "cl.exe", "/nologo", src, "/I", include_dir);
     append_flags(&cmd, "//%cflags:");
+    if (plot_lines(sb_to_sv(source), &interactive, NULL) && interactive) cmd_append(&cmd, "/DHJ_PLOT_INTERACTIVE");
     if (exe) cmd_append(&cmd, "/DHJ_IMPLEMENTATION", temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir)); // no libhj on Windows
     else     cmd_append(&cmd, "/Zs");
 #else
-    bool tcc = is_tcc(build_cc);
+    bool tcc = is_tcc(build_cc), interactive;
     cmd_append(&cmd, build_cc, "-Werror=implicit-int", src, temp_sprintf("-I%s", include_dir));
     append_flags(&cmd, "//%cflags:");
+    if (plot_lines(sb_to_sv(source), &interactive, NULL) && interactive) cmd_append(&cmd, "-DHJ_PLOT_INTERACTIVE");
     for (size_t i = 0; i < build_uses.count; i++) append_words(&cmd, build_uses.items[i].cflags);
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
     if (kind == LIBRARY && tcc) cmd_append(&cmd, "-g"); // else TinyCC keeps no symbol table for read_globals()
@@ -1178,6 +1201,8 @@ static void run_cell(const char *id, const char *code)
         ok = undo(code, &error);
 #endif
     } else if (!uses_ok) {
+        ok = false;
+    } else if (!plot_lines(sv_from_cstr(code), &(bool){false}, &error)) {
         ok = false;
     } else {
         // The function's name shows in compiler messages, so it is the same in every library; the file

@@ -2,7 +2,10 @@
 the figures of tests/plots/figures.c with the .svg files stored next to it, and read ticks, legends and
 lines out of the SVG. After a deliberate change, `HJ_UPDATE_PLOTS=1 ./nob test -k plot` rewrites the stored
 files: look at them before committing."""
+import base64
 import difflib
+import json
+import math
 import os
 import re
 import subprocess
@@ -14,7 +17,9 @@ from conftest import ROOT, need
 
 PLOTS = os.path.join(ROOT, "tests", "plots")
 INCLUDE = os.path.join(ROOT, "include")
-NAMES = ["functions", "poles", "adaptive", "scatter", "loglog", "semilog", "factors", "grid", "options", "empty"]
+NAMES = ["functions", "poles", "adaptive", "scatter", "loglog", "semilog", "factors", "grid", "options", "empty",
+         "heatmap", "diverging", "rings", "quiver", "orientation", "lines"]
+VEGA = ["quiver", "lines"]           # Vega-Lite stored as well; heatmap's is drawn but too large to store
 NS = "{http://www.w3.org/2000/svg}"
 
 
@@ -31,12 +36,15 @@ def drawn(tmp_path_factory):
     for name in NAMES:
         with open(os.path.join(folder, name + ".svg"), encoding="utf-8") as f:
             figures[name] = f.read()
+    for name in VEGA + ["heatmap"]:
+        with open(os.path.join(folder, name + ".vl.json"), encoding="utf-8") as f:
+            figures[name + ".vl.json"] = f.read()
     return figures
 
 
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", NAMES + [name + ".vl.json" for name in VEGA])
 def test_figures_match_the_stored_svg(drawn, name):
-    stored = os.path.join(PLOTS, name + ".svg")
+    stored = os.path.join(PLOTS, name if name.endswith(".json") else name + ".svg")
     if os.environ.get("HJ_UPDATE_PLOTS"):
         with open(stored, "w", encoding="utf-8") as f:
             f.write(drawn[name])
@@ -44,8 +52,8 @@ def test_figures_match_the_stored_svg(drawn, name):
         expected = f.read()
     if drawn[name] != expected:
         diff = "".join(difflib.unified_diff(expected.splitlines(True), drawn[name].splitlines(True),
-                                            f"tests/plots/{name}.svg", "drawn now", n=0))
-        pytest.fail(f"{name}.svg differs from the stored file (HJ_UPDATE_PLOTS=1 rewrites it):\n{diff[:4000]}")
+                                            f"tests/plots/{name}", "drawn now", n=0))
+        pytest.fail(f"{name} differs from the stored file (HJ_UPDATE_PLOTS=1 rewrites it):\n{diff[:4000]}")
 
 
 def test_figures_under_the_sanitizers(drawn, tmp_path):
@@ -60,10 +68,14 @@ def test_figures_under_the_sanitizers(drawn, tmp_path):
     for name in NAMES:
         with open(os.path.join(tmp_path, name + ".svg"), encoding="utf-8") as f:
             assert f.read() == drawn[name], name
+    for name in VEGA:
+        with open(os.path.join(tmp_path, name + ".vl.json"), encoding="utf-8") as f:
+            assert f.read() == drawn[name + ".vl.json"], name
 
 
 def test_every_stored_figure_is_drawn():
     assert sorted(f[:-4] for f in os.listdir(PLOTS) if f.endswith(".svg")) == sorted(NAMES)
+    assert sorted(f[:-8] for f in os.listdir(PLOTS) if f.endswith(".vl.json")) == sorted(VEGA)
 
 
 def svg(drawn, name):
@@ -206,6 +218,155 @@ def test_the_legend_finds_a_free_corner(drawn):
     assert not groups(svg(drawn, "grid"), "legend")  # no labels, no legend
     texts = ["".join(t.itertext()) for t in groups(svg(drawn, "adaptive"), "legend")[0].iter(NS + "text")]
     assert texts == ["sin(1/x)", "tanh 200(x − 0.3)", "√x"]
+
+
+def image_pixels(root, cls=None):
+    """The (x, y, width, height) and decoded pixels of the first <image> (in a group of class cls)."""
+    from test_display import png_pixels
+    scope = groups(root, cls)[0] if cls else root
+    image = next(scope.iter(NS + "image"))
+    data = image.get("href").split(",", 1)[1]
+    box = tuple(float(image.get(k)) for k in ("x", "y", "width", "height"))
+    return box, png_pixels(base64.b64decode(data))
+
+
+def test_a_heat_maps_rows_go_up(drawn):
+    """z = 10 j + i on a 3 x 2 grid, gray from black (0) to white (12): the image's top row is j = 1."""
+    root = svg(drawn, "orientation")
+    box, (width, height, pixels) = image_pixels(root)
+    assert (width, height) == (3, 2)
+    grays = [pixels[4 * k] for k in range(6)]
+    assert grays == [round(255 * z / 12 + 1e-9) for z in (10, 11, 12, 0, 1, 2)]
+    assert all(pixels[4 * k + 3] == 255 for k in range(6))
+    frame, = frames(root)
+    assert box == (frame["x"], frame["y"], frame["width"], frame["height"])  # half a cell beyond the samples
+
+
+def test_a_missing_value_leaves_a_cell_out(drawn):
+    root = svg(drawn, "heatmap")
+    _, (width, height, pixels) = image_pixels(root)
+    corner = 4 * ((height - 1) * width)  # the sample at (x0, y0): bottom left
+    assert pixels[corner + 3] == 0 and pixels[corner + 4 + 3] == 255
+
+
+def test_the_colour_bar(drawn):
+    bar = groups(svg(drawn, "heatmap"), "colorbar")[0]
+    assert [marked(t) for t in bar.iter(NS + "text")] == ["0.2", "0.4", "0.6", "0.8", "1.0", "z"]
+    _, (width, height, pixels) = image_pixels(svg(drawn, "heatmap"), "colorbar")
+    assert (width, height) == (1, 256)
+    assert tuple(pixels[:3]) == (0xfd, 0xe7, 0x25) and tuple(pixels[-4:-1]) == (0x44, 0x01, 0x54)  # viridis, top to bottom
+
+
+def contours(root):
+    """Each contour line's subpaths as lists of (x, y) pixels."""
+    found = []
+    for path in root.iter(NS + "path"):
+        if path.get("class") == "contour":
+            for command, x, y in re.findall(r"([ML])(-?[\d.]+) (-?[\d.]+)", path.get("d")):
+                if command == "M":
+                    found.append([])
+                found[-1].append((float(x), float(y)))
+    return found
+
+
+def test_contours_follow_the_function(drawn):
+    """x² + y² at 0.25, 1 and 2.25: circles of radius 0.5, 1 and 1.5, each labelled."""
+    root = svg(drawn, "rings")
+    frame, = frames(root)
+    assert frame["width"] == frame["height"]  # hj_aspect(a, 1) over a square
+    unit = frame["width"] / 4                 # the grid from −2 to 2, with no margin
+    cx, cy = frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2
+    radii = sorted({round(math.hypot(x - cx, y - cy) / unit, 1) for line in contours(root) for x, y in line})
+    assert radii == [0.5, 1.0, 1.5]
+    for line in contours(root):
+        for x, y in line:
+            r = math.hypot(x - cx, y - cy) / unit
+            assert min(abs(r - 0.5), abs(r - 1), abs(r - 1.5)) < 0.01
+    labels = groups(root, "contour-labels")[0]
+    assert sorted(t.text for t in labels.iter(NS + "text")) == ["0.25", "1", "2.25"]
+
+
+def test_contour_levels_are_chosen_and_labelled(drawn):
+    labels = groups(svg(drawn, "heatmap"), "contour-labels")[0]
+    texts = [t.text for t in labels.iter(NS + "text")]
+    assert sorted(set(texts)) == [f"0.{k}" for k in range(1, 10)]  # every level, and none twice but 0.1's two arcs
+    for t in labels.iter(NS + "text"):
+        angle = float(re.match(r"rotate\((-?[\d.]+)", t.get("transform")).group(1))
+        assert -95 <= angle <= 85  # upright
+    diverging = groups(svg(drawn, "diverging"), "contour-labels")[0]
+    assert {"−0.4", "0.0", "0.4"} <= {t.text for t in diverging.iter(NS + "text")}
+
+
+def arrows(root):
+    """Each arrow of a quiver as (tail, tip) in pixels."""
+    path = next(p for p in root.iter(NS + "path") if p.get("class") == "quiver")
+    found = []
+    for tail, tip in re.findall(r"M(-?[\d.]+ -?[\d.]+)L-?[\d.]+ -?[\d.]+M(-?[\d.]+ -?[\d.]+)L", path.get("d")):
+        found.append((tuple(map(float, tail.split())), tuple(map(float, tip.split()))))
+    return found
+
+
+def test_arrows_go_round_for_the_rotation_field(drawn):
+    root = svg(drawn, "quiver")
+    frame, = frames(root)
+    cx, cy = frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2
+    found = arrows(root)
+    assert len(found) == 15 * 15 - 1  # all but the centre's, which has no length
+    longest = 0
+    for (x0, y0), (x1, y1) in found:
+        mx, my, dx, dy = (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0
+        rx, ry = mx - cx, my - cy
+        r, d = math.hypot(rx, ry), math.hypot(dx, dy)
+        longest = max(longest, d)
+        assert abs(rx * dx + ry * dy) / (r * d) < 0.01  # along the circle through it
+        assert rx * dy - ry * dx < 0                   # counterclockwise in x, y (y is up, pixels go down)
+    step = frame["width"] / (2 + 2 / 14) / 7       # the grid's step, 1/7, in pixels
+    assert abs(longest - 0.9 * step) < 0.05
+    assert legend_corner(root) in ("upper right", "upper left", "lower right", "lower left")
+
+
+def test_vegalite_layers(drawn):
+    spec = json.loads(drawn["lines.vl.json"])
+    assert spec["$schema"].endswith("vega-lite/v5.json")
+    marks = [layer.get("mark", {}).get("type") if "mark" in layer else [m["mark"]["type"] for m in layer["layer"]]
+             for layer in spec["layer"]]
+    assert marks == [["line", "point"], "point"]
+    assert spec["title"] == "e^(−x/4) and x₁"  # scripts as Unicode where they exist
+    dots = spec["layer"][1]
+    assert dots["mark"]["filled"] is False and dots["mark"]["color"] == "#222"  # its style's stroke
+    assert dots["encoding"]["color"]["scale"]["domain"] == ["sin x", "measured"]
+    heat = json.loads(drawn["heatmap.vl.json"])
+    assert heat["layer"][0]["mark"]["type"] == "rect" and heat["layer"][0]["encoding"]["fill"]["scale"]["scheme"] == "viridis"
+    assert heat["title"] == "e^(−((x − 1/2)² + y²)/2)"
+
+
+@pytest.mark.parametrize("name", VEGA + ["heatmap"])
+def test_vegalite_renders(drawn, name):
+    vl_convert = pytest.importorskip("vl_convert")
+    rendered = vl_convert.vegalite_to_svg(json.loads(drawn[name + ".vl.json"]))
+    assert rendered.startswith("<svg")
+
+
+@pytest.mark.posix
+def test_interactive_figures_carry_vegalite(kernel):
+    kernel.ok("#include <hj_plot.h>\n#include <math.h>", "plot")
+    figure = 'hj_axes *a = hj_axes_new(); hj_fplot(a, sin, 0, 3, "sin x"); hj_show(a);'
+
+    def kinds(cell):
+        return [sorted(m["content"]["data"]) for m in cell.messages if m["msg_type"] == "display_data"]
+
+    assert kinds(kernel.ok(figure)) == [["image/svg+xml"]]
+    both = [["application/vnd.vegalite.v5+json", "image/svg+xml"]]
+    assert kinds(kernel.ok("//%plot: interactive\n" + figure)) == both
+    assert kinds(kernel.ok(figure.replace("hj_show(a);", "hj_interactive(a); hj_show(a);"))) == both
+    grid = 'hj_figure *f = hj_figure_new(1, 2); hj_fplot(hj_figure_axes(f, 0, 1), sin, 0, 3, NULL); hj_figure_show(f);'
+    cell = kernel.ok("//%plot: interactive\n" + grid)
+    assert kinds(cell) == both
+    spec = [m["content"]["data"] for m in cell.messages if m["msg_type"] == "display_data"][0]["application/vnd.vegalite.v5+json"]
+    assert [len(row["hconcat"]) for row in spec["vconcat"]] == [2]
+    assert kinds(kernel.ok(figure)) == [["image/svg+xml"]]  # the next cell is not interactive
+    failed = kernel.fails("//%plot: zoomable\n" + figure)
+    assert "//%plot: zoomable: the only option is interactive" in failed.evalue
 
 
 @pytest.mark.posix

@@ -7,16 +7,28 @@
 
 static const char *folder;
 
-static void save(hj_figure *f, const char *name)
+static void write(const char *name, const char *extension, char *text)
 {
-    char *svg = hj_figure_svg(f), path[1024];
-    snprintf(path, sizeof path, "%s/%s.svg", folder, name);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s%s", folder, name, extension);
     FILE *out = fopen(path, "w");
     if (!out) { perror(path); exit(1); }
-    fputs(svg, out);
+    fputs(text, out);
     fclose(out);
-    free(svg);
+    free(text);
+}
+
+static void save(hj_figure *f, const char *name)
+{
+    write(name, ".svg", hj_figure_svg(f));
     hj_figure_free(f);
+}
+
+// The SVG, and the Vega-Lite of an interactive figure.
+static void save_both(hj_figure *f, const char *name)
+{
+    write(name, ".vl.json", hj_figure_vegalite(f));
+    save(f, name);
 }
 
 static double damped(double x) { return exp(-x / 4) * cos(2 * x); }
@@ -118,5 +130,73 @@ int main(int argc, char **argv)
 
     a = hj_axes_new();
     save(hj_axes_figure(a), "empty");
+
+    // Fields. A heat map with contours: a bump off centre, levels chosen, the colour bar labelled.
+    enum { NX = 61, NY = 41 };
+    static double bump[NX * NY], lobes[NX * NY], rings[41 * 41], u[15 * 15], v[15 * 15];
+    for (int j = 0; j < NY; j++)
+        for (int i = 0; i < NX; i++) {
+            double x = -3 + 6.0 * i / (NX - 1), y = -2 + 4.0 * j / (NY - 1);
+            bump[j * NX + i] = exp(-((x - 0.5) * (x - 0.5) + y * y) / 2);
+            lobes[j * NX + i] = x * y * exp(-(x * x + y * y) / 3);
+        }
+    bump[0] = NAN; // a missing value: a transparent cell, and no contour through it
+    a = hj_axes_new();
+    hj_heatmap(a, NX, NY, bump, -3, 3, -2, 2);
+    hj_contour(a, NX, NY, bump, -3, 3, -2, 2, 8, NULL);
+    hj_title(a, "e^{−((x − 1/2)^{2} + y^{2})/2}");
+    hj_xlabel(a, "x");
+    hj_ylabel(a, "y");
+    hj_zlabel(a, "z");
+    save_both(hj_axes_figure(a), "heatmap");
+
+    // Signed: the diverging map around 0, equal scales
+    a = hj_axes_new();
+    hj_colormap(a, "diverging");
+    hj_heatmap(a, NX, NY, lobes, -3, 3, -2, 2);
+    hj_contour(a, NX, NY, lobes, -3, 3, -2, 2, 10, NULL);
+    hj_aspect(a, 1);
+    save(hj_axes_figure(a), "diverging");
+
+    // Circles: x^2 + y^2 at the levels given, alone, in gray
+    for (int j = 0; j < 41; j++)
+        for (int i = 0; i < 41; i++) {
+            double x = -2 + 0.1 * i, y = -2 + 0.1 * j;
+            rings[j * 41 + i] = x * x + y * y;
+        }
+    a = hj_axes_new();
+    const double levels[3] = { 0.25, 1, 2.25 };
+    hj_contour(a, 41, 41, rings, -2, 2, -2, 2, 3, levels);
+    hj_aspect(a, 1);
+    save(hj_axes_figure(a), "rings");
+
+    // The rotation field (-y, x): arrows along circles
+    for (int j = 0; j < 15; j++)
+        for (int i = 0; i < 15; i++) {
+            u[j * 15 + i] = -(-1 + j / 7.0);
+            v[j * 15 + i] = -1 + i / 7.0;
+        }
+    a = hj_axes_new();
+    hj_quiver(a, 15, 15, u, v, -1, 1, -1, 1, "(−y, x)");
+    hj_aspect(a, 1);
+    hj_xlabel(a, "x");
+    hj_ylabel(a, "y");
+    save_both(hj_axes_figure(a), "quiver");
+
+    // Which way is up: z = 10 j + i on a 3 x 2 grid, in gray from 0 to 12
+    double steps[6] = { 0, 1, 2, 10, 11, 12 };
+    a = hj_axes_new();
+    hj_colormap(a, "gray");
+    hj_heatmap(a, 3, 2, steps, 0, 2, 0, 1);
+    hj_size(a, 300, 200);
+    save(hj_axes_figure(a), "orientation");
+
+    // Lines, dots and a legend as Vega-Lite
+    a = hj_axes_new();
+    hj_fplot(a, sin, 0, 10, "sin x");
+    hj_scatter(a, 30, xs, ys, "measured");
+    hj_style(a, "fill: none; stroke: #222");
+    hj_title(a, "e^{−x/4} and x_{1}");
+    save_both(hj_axes_figure(a), "lines");
     return 0;
 }
