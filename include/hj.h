@@ -227,22 +227,22 @@ static void hj__to_file(const char *mime, const void *data, size_t size, hj_area
     if (area) memcpy(area->file, path, strlen(path) + 1);
 }
 
-// One item: data of one MIME type, and text/plain beside it when plain is not NULL; it goes into the area
-// hj_display_update() named, if any. Outside the kernel, text/plain is printed.
-static void hj__show(const char *mime, const void *data, size_t size, const char *plain)
+// One item: the same thing in count MIME types, the richest first; it goes into the area
+// hj_display_update() named, if any. Outside the kernel, the first is written to a file, or printed if it
+// is text/plain.
+static void hj__show_all(int count, const char *const *mimes, const void *const *data, const size_t *sizes)
 {
     hj_area *area = hj__next_area;
     hj__next_area = NULL;
     hj__buf b = { NULL, 0, 0 };
     hj__puts(&b, "{\"data\": {");
-    hj__string(&b, mime, strlen(mime));
-    hj__puts(&b, ": ");
-    if (hj__is_json(mime)) hj__put(&b, data, size);
-    else if (hj__is_text(mime)) hj__string(&b, (const char *)data, size);
-    else hj__base64(&b, (const unsigned char *)data, size);
-    if (plain) {
-        hj__puts(&b, ", \"text/plain\": ");
-        hj__string(&b, plain, strlen(plain));
+    for (int i = 0; i < count; i++) {
+        if (i) hj__puts(&b, ", ");
+        hj__string(&b, mimes[i], strlen(mimes[i]));
+        hj__puts(&b, ": ");
+        if (hj__is_json(mimes[i])) hj__put(&b, data[i], sizes[i]);
+        else if (hj__is_text(mimes[i])) hj__string(&b, (const char *)data[i], sizes[i]);
+        else hj__base64(&b, (const unsigned char *)data[i], sizes[i]);
     }
     hj__puts(&b, "}, \"metadata\": {}");
     if (area) {
@@ -252,13 +252,22 @@ static void hj__show(const char *mime, const void *data, size_t size, const char
     }
     hj__puts(&b, "}");
     if (hj__send(b.data, b.size)) {
-    } else if (strcmp(mime, "text/plain") == 0) {
-        fwrite(data, 1, size, stdout);
+    } else if (strcmp(mimes[0], "text/plain") == 0) {
+        fwrite(data[0], 1, sizes[0], stdout);
         putchar('\n');
     } else {
-        hj__to_file(mime, data, size, area);
+        hj__to_file(mimes[0], data[0], sizes[0], area);
     }
     free(b.data);
+}
+
+// One item of one MIME type, with text/plain beside it when plain is not NULL.
+static void hj__show(const char *mime, const void *data, size_t size, const char *plain)
+{
+    const char *mimes[2] = { mime, "text/plain" };
+    const void *items[2] = { data, plain };
+    size_t sizes[2] = { size, plain ? strlen(plain) : 0 };
+    hj__show_all(plain ? 2 : 1, mimes, items, sizes);
 }
 
 void hj_display(const char *mime, const void *data, size_t size) { hj__show(mime, data, size, NULL); }

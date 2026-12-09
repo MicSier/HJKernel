@@ -83,6 +83,7 @@ then starts a new host, with globals from their initializers.
 Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker flags; in a definition
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
 A line `//%time` in a cell prints how long it took to build (and with which compiler), load, fork and run.
+A line `//%plot: interactive` makes the figures `hj_plot.h` shows carry Vega-Lite too (see below).
 
 On Linux, a line `//%use: ...` in a definition cell names a library that is built once: every later cell
 links it, and the host loads it when it starts, so cells compile only notebook code.
@@ -182,8 +183,31 @@ hj_show(ax);                                          // one item under the cell
   or where `hj_legend()` says.
 - **Figures:** `hj_figure_new(rows, cols)` makes a grid, `hj_figure_axes()` reaches each axes, and axes in a
   column or row line up. `hj_size()`/`hj_figure_size()` set the size, `hj_figure_show()` shows a grid, and
-  `hj_figure_svg()` returns the SVG text, to save to a file. A figure is one item, so
-  `hj_display_update()` before `hj_show()` redraws an area.
+  `hj_figure_svg()` returns the SVG text, to save to a file. `hj_aspect(ax, 1)` makes a unit as long in y
+  as in x. A figure is one item, so `hj_display_update()` before `hj_show()` redraws an area.
+
+Fields sampled on a grid, `z[j * nx + i]` at `x0 + i (x1 − x0)/(nx − 1)`, `y0 + j (y1 − y0)/(ny − 1)`, so
+that row 0 is at the bottom:
+
+```c
+hj_heatmap(ax, nx, ny, z, x0, x1, y0, y1);           // a cell of colour per sample, and a colour bar
+hj_contour(ax, nx, ny, z, x0, x1, y0, y1, 8, NULL);  // lines of constant z at about 8 chosen levels, labelled
+hj_contour(ax, nx, ny, z, x0, x1, y0, y1, 3, levels); // or at the levels given
+hj_quiver(ax, nx, ny, u, v, x0, x1, y0, y1, "E");    // an arrow (u, v) at each sample
+hj_colormap(ax, "diverging");                        // "viridis" (default), "diverging" (0 white), "gray"
+hj_zlim(ax, -3, 3); hj_zlabel(ax, "φ");             // the colours' range and the colour bar's label
+```
+
+A heat map is a PNG inside the SVG, one pixel per sample; a missing value (NaN) leaves its cell out.
+Contours come from marching squares, and each line long enough gets one label where it meets no other.
+The longest arrow of a quiver is 0.9 of the grid's step.
+
+**Interactive figures:** a line `//%plot: interactive` in a cell (or `hj_interactive(ax)`) makes the cell's
+figures carry [Vega-Lite](https://vega.github.io/vega-lite/) JSON as well as SVG. JupyterLab prefers the
+Vega-Lite and shows it with tooltips (values under the pointer) and zoom; GitHub and other static views show
+the SVG. Vega-Lite draws its own ticks and legend, and heat maps over 100 × 100 show every k-th cell.
+JupyterLab asks before rendering Vega-Lite in a notebook it does not trust, and saves a PNG of it beside the
+JSON. `hj_figure_vegalite()` returns the JSON.
 
 The same figure gives the same SVG text on every machine, so `tests/test_plot.py` compares the figures of
 [tests/plots/figures.c](tests/plots/figures.c) with the files stored beside it; after a deliberate change,
@@ -229,7 +253,7 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 ## Tests
 
 ```bash
-pip install jupyter_client nbclient pytest
+pip install jupyter_client nbclient pytest vl-convert-python   # the last only to check Vega-Lite
 ./nob test                 # builds, then runs every test
 ./nob test -k undo         # arguments after "test" go to pytest: here only the tests named *undo*
 ./nob test --sanitize      # the same tests against a build with AddressSanitizer and UBSan
@@ -250,7 +274,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
-| [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner, the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
+| [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb` and `plots.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 

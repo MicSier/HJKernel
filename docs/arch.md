@@ -11,7 +11,7 @@ accept `pip install`), clone both repositories, then build and register the C ke
 ```sh
 sudo pacman -S --needed base-devel git gmp tcc zeromq cppzmq python bear
 python -m venv ~/.venvs/hj && source ~/.venvs/hj/bin/activate
-pip install jupyterlab jupyter_client nbclient pytest
+pip install jupyterlab jupyter_client nbclient pytest vl-convert-python
 mkdir -p ~/src && cd ~/src
 git clone https://github.com/MicSier/HJKernel
 git clone https://github.com/MicSier/RG

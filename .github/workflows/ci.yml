@@ -60,8 +60,9 @@ jobs:
         with:
           python-version: "3.x"
 
-      - name: Install jupyter_client, nbclient and pytest
-        run: python -m pip install jupyter_client nbclient pytest
+      # vl-convert-python renders the Vega-Lite of interactive figures, as a check that it is valid
+      - name: Install jupyter_client, nbclient, pytest and vl-convert-python
+        run: python -m pip install jupyter_client nbclient pytest vl-convert-python
 
       - name: Show tool versions
         run: |
@@ -95,8 +96,8 @@ jobs:
           path: RG
 
       # Arch's Python does not take pip install, so a virtual environment as in docs/arch.md.
-      - name: Install jupyter_client, nbclient and pytest
-        run: python -m venv /venv && /venv/bin/pip install jupyter_client nbclient pytest
+      - name: Install jupyter_client, nbclient, pytest and vl-convert-python
+        run: python -m venv /venv && /venv/bin/pip install jupyter_client nbclient pytest vl-convert-python
 
       - name: Show tool versions
         run: |
