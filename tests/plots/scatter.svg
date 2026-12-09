@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400" font-family="sans-serif" font-size="12" fill="#222">
+<rect width="100%" height="100%" fill="white"/>
+<g class="dots" fill="#0077bb"><circle cx="67.53" cy="311.93" r="3"/><circle cx="85.3" cy="320.71" r="3"/><circle cx="103.07" cy="335.59" r="3"/><circle cx="120.84" cy="315.26" r="3"/><circle cx="138.61" cy="272.81" r="3"/><circle cx="156.38" cy="288.36" r="3"/><circle cx="174.16" cy="255.16" r="3"/><circle cx="191.93" cy="280.79" r="3"/><circle cx="209.7" cy="222.82" r="3"/><circle cx="227.47" cy="266.75" r="3"/><circle cx="245.24" cy="216.64" r="3"/><circle cx="263.01" cy="205.49" r="3"/><circle cx="280.79" cy="236.68" r="3"/><circle cx="298.56" cy="181.67" r="3"/><circle cx="316.33" cy="208.03" r="3"/><circle cx="334.1" cy="192.76" r="3"/><circle cx="351.87" cy="149.72" r="3"/><circle cx="369.64" cy="133.98" r="3"/><circle cx="387.41" cy="126.69" r="3"/><circle cx="405.19" cy="151.11" r="3"/><circle cx="422.96" cy="116.88" r="3"/><circle cx="440.73" cy="106.09" r="3"/><circle cx="458.5" cy="111.18" r="3"/><circle cx="476.27" cy="112.23" r="3"/><circle cx="494.04" cy="98.78" r="3"/><circle cx="511.82" cy="107.62" r="3"/><circle cx="529.59" cy="98.94" r="3"/><circle cx="547.36" cy="35.6" r="3"/><circle cx="565.13" cy="27.41" r="3"/><circle cx="582.9" cy="40.17" r="3"/></g>
+<path class="line" fill="none" stroke="#ee7733" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" style="stroke-dasharray: 6 3" d="M67.53 332.35L600.67 30.35"/>
+<rect x="46.2" y="12" width="575.8" height="339" fill="none" stroke="#222" class="frame"/>
+<path stroke="#222" stroke-width="0.8" d="M67.53 351v-6M67.53 12v6M94.18 351v-3M94.18 12v3M120.84 351v-3M120.84 12v3M147.5 351v-3M147.5 12v3M174.16 351v-6M174.16 12v6M200.81 351v-3M200.81 12v3M227.47 351v-3M227.47 12v3M254.13 351v-3M254.13 12v3M280.79 351v-6M280.79 12v6M307.44 351v-3M307.44 12v3M334.1 351v-3M334.1 12v3M360.76 351v-3M360.76 12v3M387.41 351v-6M387.41 12v6M414.07 351v-3M414.07 12v3M440.73 351v-3M440.73 12v3M467.39 351v-3M467.39 12v3M494.04 351v-6M494.04 12v6M520.7 351v-3M520.7 12v3M547.36 351v-3M547.36 12v3M574.02 351v-3M574.02 12v3M600.67 351v-6M600.67 12v6M46.2 344.43h3M622 344.43h-3M46.2 332.35h6M622 332.35h-6M46.2 320.27h3M622 320.27h-3M46.2 308.19h3M622 308.19h-3M46.2 296.11h3M622 296.11h-3M46.2 284.03h3M622 284.03h-3M46.2 271.95h6M622 271.95h-6M46.2 259.87h3M622 259.87h-3M46.2 247.79h3M622 247.79h-3M46.2 235.71h3M622 235.71h-3M46.2 223.63h3M622 223.63h-3M46.2 211.55h6M622 211.55h-6M46.2 199.47h3M622 199.47h-3M46.2 187.39h3M622 187.39h-3M46.2 175.31h3M622 175.31h-3M46.2 163.23h3M622 163.23h-3M46.2 151.15h6M622 151.15h-6M46.2 139.07h3M622 139.07h-3M46.2 126.99h3M622 126.99h-3M46.2 114.91h3M622 114.91h-3M46.2 102.83h3M622 102.83h-3M46.2 90.75h6M622 90.75h-6M46.2 78.67h3M622 78.67h-3M46.2 66.59h3M622 66.59h-3M46.2 54.51h3M622 54.51h-3M46.2 42.43h3M622 42.43h-3M46.2 30.35h6M622 30.35h-6M46.2 18.27h3M622 18.27h-3"/>
+<g class="x-ticks" text-anchor="middle">
+<text x="67.53" y="369">0</text>
+<text x="174.16" y="369">2</text>
+<text x="280.79" y="369">4</text>
+<text x="387.41" y="369">6</text>
+<text x="494.04" y="369">8</text>
+<text x="600.67" y="369">10</text>
+</g>
+<g class="y-ticks" text-anchor="end">
+<text x="40.2" y="336.55">2</text>
+<text x="40.2" y="276.15">3</text>
+<text x="40.2" y="215.75">4</text>
+<text x="40.2" y="155.35">5</text>
+<text x="40.2" y="94.95">6</text>
+<text x="40.2" y="34.55">7</text>
+</g>
+<text x="334.1" y="390" text-anchor="middle" font-size="13" class="xlabel">time (s)</text>
+<text x="20.4" y="181.5" text-anchor="middle" font-size="13" class="ylabel" transform="rotate(-90 20.40 181.50)">distance (m)</text>
+<g class="legend">
+<rect x="54.2" y="20" width="125.2" height="42" fill="white" fill-opacity="0.85" stroke="#bbb" stroke-width="0.75"/>
+<g fill="#0077bb"><circle cx="74.2" cy="32" r="3"/></g>
+<text x="92.2" y="36.2">measured</text>
+<path fill="none" stroke="#ee7733" stroke-width="1.75" stroke-linecap="round" style="stroke-dasharray: 6 3" d="M62.2 50h24"/>
+<text x="92.2" y="54.2">fit 2 + x/2</text>
+</g>
+</svg>

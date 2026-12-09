@@ -66,7 +66,7 @@ def test_bench_finds_a_failing_cell(bench):
 
 
 @pytest.mark.posix
-@pytest.mark.parametrize("name", ["display", "animation"])
+@pytest.mark.parametrize("name", ["display", "animation", "plots"])
 def test_examples_reproduce_their_outputs(bench, compiler, name):
     """animation.ipynb stores one picture, which 50 updates of an area redrew while it ran."""
     nb = nbformat.read(os.path.join(HERE, "..", "examples", f"{name}.ipynb"), as_version=4)
@@ -96,13 +96,14 @@ def test_rg_notebook_reproduces_its_outputs(bench, compiler, rg_notebook):
 
 @pytest.mark.linux
 def test_rg_notebook_on_prebuilt_libraries(bench, compiler, rg_notebook, tmp_path):
-    """CymCalc built once by //%use: instead of in every cell, and GMP loaded by //%use: instead of linked;
-    the second run finds CymCalc in the cache."""
+    """CymCalc built once by //%use: instead of in every cell, and GMP loaded by //%use: instead of linked
+    (RG's notebook has these lines itself since it draws plots); the second run finds CymCalc in the cache."""
     setup = rg_notebook.cells[1]
     for old, new in (("//%ldflags: -lgmp", "//%use: gmp"),
                      ("#define CYMCALC_IMPLEMENTATION", "//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION")):
-        assert old in setup.source
-        setup.source = setup.source.replace(old, new)
+        if new not in setup.source:
+            assert old in setup.source
+            setup.source = setup.source.replace(old, new)
     built = []
     for _ in range(2):
         r, _ = bench(rg_notebook, "-n", "1", compiler=compiler)
