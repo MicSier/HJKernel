@@ -1,6 +1,7 @@
 """The smallest useful HJNKernel kernel: prints every cell back.
 
-A cell starting with "error" fails with that text, and the cell "exit" kills the kernel.
+A cell starting with "error" fails with that text, and the cell "exit" kills the kernel. A cell
+"display: <JSON>" sends <JSON> as a display frame instead of printing it.
 """
 import json
 import sys
@@ -33,6 +34,9 @@ while True:
             sys.exit(1)
         if payload.startswith(b"error"):
             send(b"error", payload)
+        elif payload.startswith(b"display: "):
+            send(b"display", payload[len(b"display: "):])
+            send(b"ok")
         else:
             send(b"stdout", payload)
             if cell_id:

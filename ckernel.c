@@ -71,6 +71,7 @@ static const char *build_cc;          // the compiler of the build in progress
 static String_Builder scope_log = {0}; // what it said when the cell did not compile at file scope
 static volatile sig_atomic_t interrupted; // an interrupt came during the cell (POSIX)
 static Uses build_uses = {0};         // the libraries the build in progress uses: the definitions' and the cell's
+static char include_dir[1024];        // include/ next to us, with hj.h, which every build finds
 
 static void log_failures(Nob_Log_Level level, const char *fmt, va_list args)
 {
@@ -286,13 +287,13 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     const char *exe = kind == CHECK ? NULL : target;
     Cmd cmd = {0};
 #if defined(_MSC_VER) && !defined(__clang__)
-    cmd_append(&cmd, "cl.exe", "/nologo", src);
+    cmd_append(&cmd, "cl.exe", "/nologo", src, "/I", include_dir);
     append_flags(&cmd, "//%cflags:");
     if (exe) cmd_append(&cmd, temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir));
     else     cmd_append(&cmd, "/Zs");
 #else
     bool tcc = is_tcc(build_cc);
-    cmd_append(&cmd, build_cc, "-Werror=implicit-int", src);
+    cmd_append(&cmd, build_cc, "-Werror=implicit-int", src, temp_sprintf("-I%s", include_dir));
     append_flags(&cmd, "//%cflags:");
     for (size_t i = 0; i < build_uses.count; i++) append_words(&cmd, build_uses.items[i].cflags);
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
@@ -587,16 +588,17 @@ static bool resolve_uses(const char *code, const Uses *before, Uses *out, String
 #ifndef _WIN32
 // The host processes (hjhost.c) that run statement cells: the first is our child, the others descend from
 // it. Started for the first statement cell, and again once all have ended.
-static struct { int commands, answers, out, err; } host = { -1, -1, -1, -1 };
+static struct { int commands, answers, out, err, display, ack; } host = { -1, -1, -1, -1, -1, -1 };
 static String_Builder answers = {0}; // bytes from the answers pipe not used yet, kept NUL-terminated
+static String_Builder displays = {0}; // bytes from the display pipe not used yet, kept NUL-terminated
 static char *host_uses;              // the libraries of //%use: lines that the host loaded, one per line
 static char host_path[1024];
 typedef enum { HOST_NONE, HOST_OK, HOST_ERROR, HOST_BACK, HOST_ENDED, HOST_GONE } Answer; // GONE: all have ended
 
 static bool start_host(void)
 {
-    int fds[4][2]; // commands, answers, stdout, stderr
-    for (int i = 0; i < 4; i++) {
+    int fds[6][2]; // commands, answers, stdout, stderr, display (see include/hj.h), its acknowledgements
+    for (int i = 0; i < 6; i++) {
         if (pipe(fds[i]) != 0) return false;
         fcntl(fds[i][0], F_SETFD, FD_CLOEXEC);
         fcntl(fds[i][1], F_SETFD, FD_CLOEXEC);
@@ -604,30 +606,36 @@ static bool start_host(void)
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
-        // Its fds 0 to 4 as listed in hjhost.c; copied above 10 first so that no dup2 overwrites another.
-        int fd[5] = { open(NULL_DEVICE, O_RDONLY | O_CLOEXEC), fds[2][1], fds[3][1], fds[0][0], fds[1][1] };
-        for (int i = 0; i < 5; i++) fd[i] = fcntl(fd[i], F_DUPFD_CLOEXEC, 10);
-        for (int i = 0; i < 5; i++) dup2(fd[i], i);
+        // Its fds 0 to 6 as listed in hjhost.c; copied above 10 first so that no dup2 overwrites another.
+        int fd[7] = { open(NULL_DEVICE, O_RDONLY | O_CLOEXEC), fds[2][1], fds[3][1], fds[0][0], fds[1][1], fds[4][1], fds[5][0] };
+        for (int i = 0; i < 7; i++) fd[i] = fcntl(fd[i], F_DUPFD_CLOEXEC, 10);
+        for (int i = 0; i < 7; i++) dup2(fd[i], i);
+        setenv("HJ_DISPLAY", "5 6", 1);
         execl(host_path, host_path, (char *)NULL);
         dprintf(2, "could not start %s: %s\n", host_path, strerror(errno));
         _exit(127);
     }
-    close(fds[0][0]); close(fds[1][1]); close(fds[2][1]); close(fds[3][1]);
+    close(fds[0][0]); close(fds[1][1]); close(fds[2][1]); close(fds[3][1]); close(fds[4][1]); close(fds[5][0]);
     host.commands = fds[0][1];
     host.answers = fds[1][0];
     host.out = fds[2][0];
     host.err = fds[3][0];
+    host.display = fds[4][0];
+    host.ack = fds[5][1];
     fcntl(host.answers, F_SETFL, O_NONBLOCK);
     fcntl(host.out, F_SETFL, O_NONBLOCK);
     fcntl(host.err, F_SETFL, O_NONBLOCK);
+    fcntl(host.display, F_SETFL, O_NONBLOCK);
+    fcntl(host.ack, F_SETFL, O_NONBLOCK); // a token nobody waits for any more must not block us
     answers.count = 0;
+    displays.count = 0;
     return true;
 }
 
 static void close_host(void)
 {
-    close(host.commands); close(host.answers); close(host.out); close(host.err);
-    host.commands = host.answers = host.out = host.err = -1;
+    close(host.commands); close(host.answers); close(host.out); close(host.err); close(host.display); close(host.ack);
+    host.commands = host.answers = host.out = host.err = host.display = host.ack = -1;
 }
 
 // Sends everything that can be read from fd now as tag frames; false at end of file.
@@ -648,11 +656,33 @@ static void send_command(const char *tag, const char *payload)
     signal(SIGPIPE, SIG_DFL);
 }
 
+// Reads what the display pipe has and sends on every whole item: first the output the cell wrote before
+// it, which is all in the pipes because the cell waits for the item's token, then the item, then the token.
+static void forward_displays(void)
+{
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(host.display, buf, sizeof buf)) > 0) sb_append_buf(&displays, buf, (size_t)n);
+    sb_append_null(&displays);
+    displays.count--;
+    for (;;) {
+        char tag[32] = "", token[80] = "", *newline = memchr(displays.items, '\n', displays.count);
+        size_t length = 0, start = newline ? (size_t)(newline - displays.items) + 1 : 0;
+        if (!newline || sscanf(displays.items, "%31s %zu %79s", tag, &length, token) != 3 || displays.count < start + length) return;
+        forward(host.out, "stdout");
+        forward(host.err, "stderr");
+        send_frame("display", displays.items + start, length);
+        (void)!write(host.ack, temp_sprintf("%s\n", token), strlen(token) + 1);
+        displays.count -= start + length;
+        memmove(displays.items, displays.items + start + length, displays.count + 1); // with the NUL
+    }
+}
+
 // Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
 // returns HOST_NONE when no answer is waiting.
 static Answer host_answer(bool wait, String_Builder *payload)
 {
-    struct pollfd fds[3] = { { host.out, POLLIN, 0 }, { host.err, POLLIN, 0 }, { host.answers, POLLIN, 0 } };
+    struct pollfd fds[4] = { { host.out, POLLIN, 0 }, { host.err, POLLIN, 0 }, { host.answers, POLLIN, 0 }, { host.display, POLLIN, 0 } };
     bool eof = false;
     for (;;) {
         char tag[32] = "", *newline = answers.count > 0 ? memchr(answers.items, '\n', answers.count) : NULL;
@@ -666,6 +696,8 @@ static Answer host_answer(bool wait, String_Builder *payload)
             memmove(answers.items, answers.items + start + length, answers.count + 1); // with the NUL
             forward(host.out, "stdout"); // the host flushed its output before answering
             forward(host.err, "stderr");
+            forward_displays();
+            displays.count = 0; // what is left is part of an item that a crash cut short
             return strcmp(tag, "ok") == 0 ? HOST_OK : strcmp(tag, "back") == 0 ? HOST_BACK : strcmp(tag, "ended") == 0 ? HOST_ENDED : HOST_ERROR;
         }
         if (eof) {
@@ -674,7 +706,7 @@ static Answer host_answer(bool wait, String_Builder *payload)
             close_host();
             return HOST_GONE;
         }
-        int ready = poll(fds, 3, wait ? -1 : 0);
+        int ready = poll(fds, 4, wait ? -1 : 0);
         if (ready == 0) return HOST_NONE;
         if (ready < 0) {
             eof = errno != EINTR;
@@ -682,6 +714,8 @@ static Answer host_answer(bool wait, String_Builder *payload)
         }
         if (fds[0].revents && !forward(fds[0].fd, "stdout")) fds[0].fd = -1;
         if (fds[1].revents && !forward(fds[1].fd, "stderr")) fds[1].fd = -1;
+        if (fds[3].revents & POLLIN) forward_displays();
+        if (fds[3].revents & (POLLHUP | POLLERR)) fds[3].fd = -1;
         if (fds[2].revents) {
             char buf[4096];
             ssize_t n;
@@ -1239,7 +1273,9 @@ static void on_interrupt(int sig) { (void)sig; interrupted = 1; }
 int main(int argc, char **argv)
 {
     (void)argc;
-    (void)argv;
+    const char *last = strrchr(argv[0], '/'); // ./nob copies hj.h to include/ next to us
+    if (!last) last = strrchr(argv[0], '\\');
+    snprintf(include_dir, sizeof(include_dir), "%.*sinclude", last ? (int)(last - argv[0] + 1) : 0, argv[0]);
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);  // frames are binary: no \r\n translation
     _setmode(_fileno(stdout), _O_BINARY);
@@ -1270,7 +1306,8 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof(dir), "%s/ckernel-%d", tmp, pid);
     if (!mkdir_if_not_exists(dir)) return 1;
 
-    const char *info = "{\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\",\"pygments_lexer\":\"c\"}";
+    const char *info = "{\"language_info\": {\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\","
+                       "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"]}";
     send_text("info", info);
 
     char tag[32], *payload, *cell_id = NULL;

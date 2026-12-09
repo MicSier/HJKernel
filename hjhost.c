@@ -3,7 +3,7 @@
 //
 //   0  /dev/null              3  commands from ckernel
 //   1  the cell's stdout      4  answers to ckernel
-//   2  the cell's stderr
+//   2  the cell's stderr      5, 6  for include/hj.h: display frames to ckernel, and their acknowledgements
 //
 // Commands and answers are frames as in the README, "<tag> <length>\n<payload>":
 //

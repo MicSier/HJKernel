@@ -1,6 +1,8 @@
 #ifndef EXEC_HPP
 #define EXEC_HPP
 
+#include <set>
+
 #include "jupyter_protocol.hpp"
 #include "kernel_process.hpp"
 
@@ -50,6 +52,21 @@ std::string valid_utf8(std::string& carry, const std::string& bytes, bool last) 
     return out;
 }
 
+// A "display" frame holds the content of a display_data message, {"data": {...}, "metadata": {...}} and
+// maybe "transient": {"display_id": "..."}; it goes on as written, so that no number in it is rewritten.
+// The second frame with a display id becomes update_display_data, which redraws the first in place.
+void send_display(zmq::socket_t& iopub, const Message& req, const std::string& json, const std::string& key) {
+    static std::set<std::string> display_ids;
+    JsonValue content;
+    if (!parse_json_strictly(json, content) || content.type != JsonValue::Object || content["data"].type != JsonValue::Object) {
+        send_stream(iopub, req, "stderr", "not shown: a display frame needs a JSON object with \"data\", not " + json.substr(0, 200) + "\n", key);
+        return;
+    }
+    const std::string& id = content["transient"]["display_id"].s;
+    bool again = !id.empty() && !display_ids.insert(id).second;
+    publish(iopub, req, again ? "update_display_data" : "display_data", json_raw(json), key);
+}
+
 JsonValue error_content(const std::string& error) {
     JsonValue content = json_object();
     content.o["ename"] = json_string("Error");
@@ -92,6 +109,7 @@ bool handle_execute_request(zmq::socket_t& shell, zmq::socket_t& iopub, KernelPr
             std::string text = valid_utf8(carry[s], payload, false);
             if (!silent && !text.empty()) send_stream(iopub, req, tag, text, key);
         }
+        else if (tag == "display" && !silent) { std::string none; send_display(iopub, req, valid_utf8(none, payload, true), key); }
         else if (tag == "ok") break;
         else if (tag == "error") { error = payload.empty() ? "error" : valid_utf8(carry[2], payload, true); break; }
     }

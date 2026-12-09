@@ -64,7 +64,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // The kernel introduces itself with an "info" frame holding Jupyter's language_info.
+    // The kernel introduces itself with an "info" frame: Jupyter's language_info, or {"language_info": ...,
+    // "frames": [...]} with the frames it uses beyond the basic ones (README).
     KernelProcess kernel;
     std::string tag, info;
     if (!kernel.start(argv + 2) || !kernel.read_frame(tag, info) || tag != "info") {
@@ -72,6 +73,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     JsonValue language_info = parse_json(info);
+    if (language_info["language_info"].type == JsonValue::Object) language_info = JsonValue(language_info["language_info"]);
 
     JsonValue conn = parse_json(conn_json);
     std::string key = conn["key"].s;
