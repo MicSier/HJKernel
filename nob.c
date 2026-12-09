@@ -43,9 +43,17 @@ static void own_flags(Cmd *cmd, bool sanitize)
     if (sanitize) cmd_append(cmd, "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer");
 }
 
-// Builds dir/HJNKernel, dir/ckernel and (not on Windows) dir/hjhost.
+// Cell builds find include/hj.h in dir/include/, next to ckernel, so every build directory has a copy.
+static bool copy_headers(const char *dir)
+{
+    const char *include = temp_sprintf("%sinclude", dir);
+    return mkdir_if_not_exists(include) && copy_file("include/hj.h", temp_sprintf("%s/hj.h", include));
+}
+
+// Builds dir/HJNKernel, dir/ckernel and (not on Windows) dir/hjhost, and copies dir/include/hj.h.
 static bool build(Cmd *cmd, const char *dir, bool sanitize)
 {
+    if (!copy_headers(dir)) return false;
 #if MSVC
     (void)sanitize;
     cmd_append(cmd, "cl.exe", "/nologo", "/std:c++20", "/EHsc", "/W3",

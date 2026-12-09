@@ -71,7 +71,8 @@ class Kernel:
         conn_file, _ = write_connection_file(os.path.join(folder, "conn.json"), ip="127.0.0.1", key=b"secret")
         # Like Jupyter: the bridge leads its own process group, which receives interrupts.
         err = open(log, "w") if log else None
-        self.proc = subprocess.Popen([BRIDGE, conn_file, *argv], env=env, start_new_session=True, stderr=err)
+        self.folder = folder  # the kernel's working directory, as a notebook's folder is
+        self.proc = subprocess.Popen([BRIDGE, conn_file, *argv], env=env, cwd=folder, start_new_session=True, stderr=err)
         if err:
             err.close()
         self.kc = BlockingKernelClient(connection_file=conn_file)

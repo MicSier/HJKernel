@@ -17,15 +17,20 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 
 | direction        | tag      | payload                                                                 |
 |------------------|----------|-------------------------------------------------------------------------|
-| kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}` |
+| kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}`, or `{"language_info": {...}, "frames": ["display"]}` |
 | bridge -> kernel | `cell`   | optional, right before `exec`: id of the notebook cell (when the frontend sends one) |
 | bridge -> kernel | `exec`   | code of the cell to run                                                  |
 | kernel -> bridge | `stdout` | output to show (any number of frames)                                   |
 | kernel -> bridge | `stderr` | output to show as stderr                                                |
+| kernel -> bridge | `display`| rich output: JSON, the content of Jupyter's `display_data` message, e.g. `{"data": {"text/markdown": "**hi**"}, "metadata": {}}` |
 | kernel -> bridge | `ok`     | the cell finished successfully (empty payload)                          |
 | kernel -> bridge | `error`  | the cell failed; payload is the message to show                         |
 
-Every `exec` is answered by zero or more `stdout`/`stderr` frames and then exactly one `ok` or `error`.
+Every `exec` is answered by zero or more `stdout`/`stderr`/`display` frames and then exactly one `ok` or
+`error`. A `display` frame with `"transient": {"display_id": "<id>"}` whose id was shown before updates that
+output in place (`update_display_data`); one that is not a JSON object with `"data"` is reported on
+stderr instead. `frames` in `info` lists the optional frames a kernel uses, so that later requests from
+the bridge (completion, for one) go only to kernels that answer them; a plain `language_info` works too.
 Payloads are bytes, and a frame may end inside a character: HJNKernel joins split characters again and
 replaces bytes that are not UTF-8 with U+FFFD before the text goes to Jupyter.
 The kernel's stderr is not part of the protocol: it is passed through to Jupyter's log.
@@ -95,9 +100,33 @@ with the new libraries, so globals start again from their initializers, and the 
 and finding libraries prints nothing, so stored outputs do not depend on the cache; `//%time` shows the
 time and whether a library was built or taken from the cache. A changed header is built again; a file that
 the header includes is not watched.
+
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
 See [examples/hello_c.ipynb](examples/hello_c.ipynb).
+
+### Rich output: `hj.h`
+
+[include/hj.h](include/hj.h) is a single header that shows Markdown, LaTeX, HTML, SVG or data of any MIME
+type under the cell, in order with what the cell prints. Cell builds find it without a `-I` flag:
+
+```c
+#include <hj.h>                                       // a definition cell
+
+hj_markdown("# Results\n*italic* and **bold**");      // statement cells
+hj_latex("$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$");
+hj_html("<table><tr><td>a</td><td>b</td></tr></table>");
+hj_svg("<svg width='120' height='120' xmlns='http://www.w3.org/2000/svg'><circle cx='60' cy='60' r='50' fill='teal'/></svg>");
+hj_text("plain text");
+hj_display("application/json", json, strlen(json));  // any MIME type; text and JSON as they are, others in base64
+```
+
+The host gives each cell two extra pipes, named in `HJ_DISPLAY="5 6"`: hj.h flushes stdout and stderr,
+writes the item to the first and waits for the kernel's acknowledgement on the second, so an item always
+comes after what was printed before it. Programs a cell starts inherit the pipes, so their items show too.
+Elsewhere (a program cell, or an application built with `-I path/to/HJKernel/include`) each item goes to a
+new file `hj_out/<n>.<ext>` in the working directory and its path is printed; `hj_text()` prints its text.
+Show items from one thread at a time. (On Windows, where cells run as programs, items go to files for now.)
 
 ## Building
 
@@ -107,7 +136,7 @@ With [nob.h](https://github.com/tsoding/nob.h) (Linux, macOS, Windows):
 
 ```bash
 cc -o nob nob.c    # once; with MSVC: cl nob.c
-./nob              # builds build/HJNKernel, build/ckernel and build/hjhost
+./nob              # builds build/HJNKernel, build/ckernel and build/hjhost, and copies include/hj.h to build/include/
 ./nob install      # ...and registers the C kernel with Jupyter
 ./nob test         # ...and runs the tests (see Tests below)
 ```
@@ -159,6 +188,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
+| [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, crashes and undo, silent cells, program cells and applications writing `hj_out/`, display ids |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`, and RG's notebook as committed and with `//%use:` lines |
 

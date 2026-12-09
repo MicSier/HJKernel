@@ -15,7 +15,7 @@ using JsonObject = std::map<std::string, JsonValue>;
 using JsonArray = std::vector<JsonValue>;
 
 struct JsonValue {
-    enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+    enum Type { Null, Bool, Number, String, Array, Object, Raw } type = Null; // Raw: s is JSON already
     bool b = false;
     double n = 0;
     std::string s;
@@ -37,10 +37,12 @@ inline JsonValue json_array() { JsonValue v; v.type = JsonValue::Array; return v
 inline JsonValue json_string(const std::string& s) { JsonValue v; v.type = JsonValue::String; v.s = s; return v; }
 inline JsonValue json_number(double n) { JsonValue v; v.type = JsonValue::Number; v.n = n; return v; }
 inline JsonValue json_bool(bool b) { JsonValue v; v.type = JsonValue::Bool; v.b = b; return v; }
+inline JsonValue json_raw(const std::string& json) { JsonValue v; v.type = JsonValue::Raw; v.s = json; return v; }
 
 struct Parser {
     const std::string& text;
     size_t pos;
+    bool failed = false; // the text is not valid JSON; what was parsed so far is returned
 
     Parser(const std::string& t) : text(t), pos(0) {}
 
@@ -74,9 +76,10 @@ struct Parser {
         std::string out;
         if (pos >= text.size() || text[pos] != '"') return out;
         pos++;
+        bool closed = false;
         while (pos < text.size()) {
             char c = text[pos++];
-            if (c == '"') break;
+            if (c == '"') { closed = true; break; }
             if (c != '\\') { out += c; continue; }
             if (pos >= text.size()) break;
             char next = text[pos++];
@@ -95,6 +98,7 @@ struct Parser {
             }
             else out += next; // '"', '\\', '/'
         }
+        if (!closed) failed = true;
         return out;
     }
 
@@ -112,12 +116,16 @@ struct Parser {
             if (text[pos] == '+' || text[pos] == '-') pos++;
             while (pos < text.size() && std::isdigit((unsigned char)text[pos])) pos++;
         }
-        return std::stod(text.substr(start, pos - start));
+        std::string digits = text.substr(start, pos - start);
+        char* end = nullptr;
+        double n = std::strtod(digits.c_str(), &end);
+        if (digits.empty() || *end != '\0') failed = true;
+        return n;
     }
 
     JsonValue parse_value() {
         skip();
-        if (pos >= text.size()) return JsonValue();
+        if (pos >= text.size()) { failed = true; return JsonValue(); }
 
         if (text[pos] == '"') {
             return json_string(parse_string());
@@ -141,10 +149,10 @@ struct Parser {
             pos++;
             JsonValue arr = json_array();
             if (match(']')) return arr;
-            while (pos < text.size()) {
+            while (!failed) {
                 arr.a.push_back(parse_value());
-                if (match(']')) break;
-                match(',');
+                if (match(']')) return arr;
+                if (!match(',')) failed = true;
             }
             return arr;
         }
@@ -152,16 +160,18 @@ struct Parser {
             pos++;
             JsonValue obj = json_object();
             if (match('}')) return obj;
-            while (pos < text.size()) {
+            while (!failed) {
                 skip();
+                if (pos >= text.size() || text[pos] != '"') { failed = true; break; }
                 std::string key = parse_string();
-                match(':');
+                if (!match(':')) { failed = true; break; }
                 obj.o[key] = parse_value();
-                if (match('}')) break;
-                match(',');
+                if (match('}')) return obj;
+                if (!match(',')) failed = true;
             }
             return obj;
         }
+        failed = true;
         return JsonValue();
     }
 };
@@ -171,12 +181,23 @@ inline JsonValue parse_json(const std::string& text) {
     return p.parse_value();
 }
 
+// Like parse_json, and false unless the whole text is one valid JSON value.
+inline bool parse_json_strictly(const std::string& text, JsonValue& value) {
+    Parser p(text);
+    value = p.parse_value();
+    p.skip();
+    return !p.failed && p.pos == text.size();
+}
+
 inline std::string JsonValue::to_string() const {
     std::ostringstream os;
 
     switch (type) {
     case Null:
         os << "null";
+        break;
+    case Raw:
+        os << s;
         break;
     case Bool:
         os << (b ? "true" : "false");
