@@ -22,6 +22,11 @@
 // a definition name libraries built once, which every later build links and the host loads (see Dependencies).
 // A line "//%plot: interactive" in a definition or the cell builds with HJ_PLOT_INTERACTIVE, so that the
 // figures include/hj_plot.h shows carry Vega-Lite as well as SVG.
+//
+// A cell whose first line is "//%test <name>" is a test cell, always a statement cell. The checks a
+// statement cell makes (HJ_CHECK... in include/hj.h) arrive on the display pipe; when it ends, a table of
+// them shows under it, and a failed one fails it. A test cell's table carries its name, shows even without
+// checks, and says why the cell did not finish, a crash for one.
 #define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
@@ -625,7 +630,42 @@ static String_Builder answers = {0}; // bytes from the answers pipe not used yet
 static String_Builder displays = {0}; // bytes from the display pipe not used yet, kept NUL-terminated
 static char *host_uses;              // the libraries of //%use: lines that the host loaded, one per line
 static char host_path[1024];
+static char cell_end[256];           // why the last cell run in the host did not finish ("" if it did)
 typedef enum { HOST_NONE, HOST_OK, HOST_ERROR, HOST_BACK, HOST_ENDED, HOST_GONE } Answer; // GONE: all have ended
+typedef struct { bool passed; char *where, *check, *values; } Check; // made by HJ_CHECK... (include/hj.h)
+typedef struct { Check *items; size_t count, capacity; } Checks;
+static Checks checks = {0};          // those of the cell running
+
+static void clear_checks(void)
+{
+    for (size_t i = 0; i < checks.count; i++) {
+        free(checks.items[i].where);
+        free(checks.items[i].check);
+        free(checks.items[i].values);
+    }
+    checks.count = 0;
+}
+
+// A check frame's payload: "<1|0>\0<file>\0<line>\0<check>\0<values>\0".
+static void add_check(const char *p, size_t n)
+{
+    const char *field[5];
+    for (int k = 0; k < 5; k++) {
+        const char *end = memchr(p, '\0', n);
+        if (!end) return; // not a check
+        field[k] = p;
+        n -= (size_t)(end - p) + 1;
+        p = end + 1;
+    }
+    const char *file = field[1];
+    size_t d = strlen(dir);
+    if (strncmp(file, dir, d) == 0 && file[d] == '/') file += d + 1; // TinyCC names the cell "<dir>/cell"
+    String_Builder where = {0};                                        // no temp_sprintf: there may be millions
+    sb_appendf(&where, "%s%s%s", strcmp(file, "cell") == 0 ? "" : file, strcmp(file, "cell") == 0 ? "" : ":", field[2]);
+    sb_append_null(&where);
+    Check c = { strcmp(field[0], "1") == 0, where.items, copy(field[3]), copy(field[4]) };
+    da_append(&checks, c);
+}
 
 static bool start_host(void)
 {
@@ -690,6 +730,7 @@ static void send_command(const char *tag, const char *payload)
 
 // Reads what the display pipe has and sends on every whole item: first the output the cell wrote before
 // it, which is all in the pipes because the cell waits for the item's token, then the item, then the token.
+// Checks are kept for the table under the cell, and not answered.
 static void forward_displays(void)
 {
     char buf[65536];
@@ -697,17 +738,25 @@ static void forward_displays(void)
     while ((n = read(host.display, buf, sizeof buf)) > 0) sb_append_buf(&displays, buf, (size_t)n);
     sb_append_null(&displays);
     displays.count--;
+    size_t at = 0; // where the next frame starts: what comes before is done (thousands of checks may be waiting)
     for (;;) {
-        char tag[32] = "", token[80] = "", *newline = memchr(displays.items, '\n', displays.count);
-        size_t length = 0, start = newline ? (size_t)(newline - displays.items) + 1 : 0;
-        if (!newline || sscanf(displays.items, "%31s %zu %79s", tag, &length, token) != 3 || displays.count < start + length) return;
-        forward(host.out, "stdout");
-        forward(host.err, "stderr");
-        send_frame("display", displays.items + start, length);
-        (void)!write(host.ack, temp_sprintf("%s\n", token), strlen(token) + 1);
-        displays.count -= start + length;
-        memmove(displays.items, displays.items + start + length, displays.count + 1); // with the NUL
+        char header[160] = "", tag[32] = "", token[80] = "", *frame = displays.items + at;
+        char *newline = memchr(frame, '\n', displays.count - at);
+        size_t length = 0, start = newline ? (size_t)(newline - frame) + 1 : 0;
+        if (newline) snprintf(header, sizeof header, "%.*s", (int)(start < sizeof header ? start : sizeof header - 1), frame);
+        if (!newline || sscanf(header, "%31s %zu %79s", tag, &length, token) != 3 || displays.count - at < start + length) break;
+        if (strcmp(tag, "check") == 0) {
+            add_check(frame + start, length);
+        } else {
+            forward(host.out, "stdout");
+            forward(host.err, "stderr");
+            send_frame("display", frame + start, length);
+            (void)!write(host.ack, temp_sprintf("%s\n", token), strlen(token) + 1);
+        }
+        at += start + length;
     }
+    displays.count -= at;
+    memmove(displays.items, displays.items + at, displays.count + 1); // with the NUL
 }
 
 // Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
@@ -962,19 +1011,24 @@ static bool host_ready(void)
     return host.answers >= 0;
 }
 
-// "signal 11" -> "cell was terminated by SIGSEGV (Segmentation fault)", "exit 3" -> "cell called exit(3)"
-static void describe_end(const char *how, String_Builder *error)
+// "signal 11" -> "SIGSEGV (Segmentation fault)", "exit 3" -> "exit(3)"
+static const char *end_of(const char *how)
 {
     static const char *names[32] = { [SIGABRT] = "SIGABRT", [SIGBUS] = "SIGBUS", [SIGFPE] = "SIGFPE", [SIGILL] = "SIGILL",
                                      [SIGINT] = "SIGINT", [SIGKILL] = "SIGKILL", [SIGSEGV] = "SIGSEGV", [SIGTERM] = "SIGTERM" };
     int code;
     if (sscanf(how, "signal %d", &code) == 1)
-        sb_appendf(error, "cell was terminated by %s (%s)", code > 0 && code < 32 && names[code] ? names[code] : temp_sprintf("signal %d", code),
-                   strsignal(code));
-    else if (sscanf(how, "exit %d", &code) == 1)
-        sb_appendf(error, "cell called exit(%d)", code);
-    else
-        sb_append_cstr(error, "the host process ended");
+        return temp_sprintf("%s (%s)", code > 0 && code < 32 && names[code] ? names[code] : temp_sprintf("signal %d", code), strsignal(code));
+    if (sscanf(how, "exit %d", &code) == 1) return temp_sprintf("exit(%d)", code);
+    return "the host process ended";
+}
+
+// "signal 11" -> "cell was terminated by SIGSEGV (Segmentation fault)", "exit 3" -> "cell called exit(3)"
+static void describe_end(const char *how, String_Builder *error)
+{
+    const char *verb = strncmp(how, "signal", 6) == 0 ? "cell was terminated by " : strncmp(how, "exit", 4) == 0 ? "cell called " : "";
+    sb_appendf(error, "%s%s", verb, end_of(how));
+    snprintf(cell_end, sizeof cell_end, "%s", end_of(how));
 }
 
 // Runs function from library in the host, sending its output while it runs. Globals carry over from the
@@ -1037,6 +1091,7 @@ static bool host_run(const char *library, const char *function, const char *code
 #endif
     sb_append_null(&command);
     send_command("run", command.items);
+    cell_end[0] = '\0';
 
     Answer a = host_answer(true, &payload);
     int result = 0, checkpoints = 0, dropped = 0;
@@ -1050,8 +1105,10 @@ static bool host_run(const char *library, const char *function, const char *code
         next = (Globals){0};
         resets = (Globals){0};
         if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
+        if (result != 0) snprintf(cell_end, sizeof cell_end, "exit code %d", result);
     } else if (a == HOST_ERROR) {
         sb_append_cstr(error, payload.items); // the library did not load
+        snprintf(cell_end, sizeof cell_end, "its library did not load");
     } else {
         describe_end(a == HOST_GONE ? "" : payload.items, error); // GONE: no process was left to say how
         if (a == HOST_BACK) {
@@ -1089,7 +1146,108 @@ static bool undo(const char *code, String_Builder *error)
     sb_free(payload);
     return ok;
 }
+
+// s as the text of a JSON string (json) or of HTML.
+static void append_escaped(String_Builder *sb, const char *s, bool json)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (json && (c == '"' || c == '\\')) sb_appendf(sb, "\\%c", c);
+        else if (json && c == '\n') sb_append_cstr(sb, "\\n");
+        else if (json && c < 0x20) sb_appendf(sb, "\\u%04x", c);
+        else if (!json && (c == '&' || c == '<' || c == '>')) sb_append_cstr(sb, c == '&' ? "&amp;" : c == '<' ? "&lt;" : "&gt;");
+        else da_append(sb, *s);
+    }
+}
+
+// The table of the cell's checks, under it: where each is, passed or failed, what it checks, and its values.
+// test: the test cell's name, or NULL; end: why the cell did not finish, or NULL. A failed check fails the cell.
+static void show_checks(const char *test, const char *end, bool *ok, String_Builder *error)
+{
+    size_t n = checks.count, failed = 0;
+    for (size_t i = 0; i < n; i++) failed += !checks.items[i].passed;
+    String_Builder result = {0}, summary = {0}, html = {0}, plain = {0}, json = {0};
+    const char *s = n == 1 ? "" : "s";
+    if (end) {
+        sb_appendf(&result, "failed: %s", end);
+        if (n > 0) sb_appendf(&result, " after %zu check%s", n, s);
+        if (failed > 0) sb_appendf(&result, " (%zu failed)", failed);
+    } else if (failed) {
+        sb_appendf(&result, "%zu of %zu check%s failed", failed, n, s);
+    } else if (n > 0) {
+        sb_appendf(&result, "%zu check%s passed", n, s);
+    } else {
+        sb_append_cstr(&result, "passed, with no checks");
+    }
+    sb_append_null(&result);
+    sb_appendf(&summary, "%s%s%s%s", test ? "test " : "", test ? test : "", test ? ": " : "", result.items);
+    sb_append_null(&summary);
+
+    sb_appendf(&html, "<div style=\"color: %s; margin-bottom: 0.3em\">", end || failed ? "#c00" : "#080");
+    if (test) {
+        sb_append_cstr(&html, "<b>test ");
+        append_escaped(&html, test, false);
+        sb_append_cstr(&html, "</b>: ");
+    }
+    append_escaped(&html, result.items, false);
+    sb_append_cstr(&html, "</div>\n<table>\n<tr><th>line</th><th></th><th style=\"text-align: left\">check</th>"
+                          "<th style=\"text-align: left\">values</th></tr>\n");
+    sb_appendf(&plain, "%s\n", summary.items);
+    size_t rows = 0, left_out = 0, left_out_failed = 0; // the first 100 checks, and failed ones after them up to 1000
+    for (size_t i = 0; i < n; i++) {
+        Check *c = &checks.items[i];
+        if (rows >= 1000 || (rows >= 100 && c->passed)) {
+            left_out++;
+            left_out_failed += !c->passed;
+            continue;
+        }
+        rows++;
+        sb_appendf(&html, "<tr><td style=\"white-space: nowrap\">%s</td><td style=\"color: %s; white-space: nowrap\">%s</td>"
+                          "<td style=\"text-align: left\"><code>", c->where,
+                   c->passed ? "#080" : "#c00", c->passed ? "✓ passed" : "✗ failed");
+        append_escaped(&html, c->check, false);
+        sb_append_cstr(&html, "</code></td><td style=\"text-align: left\"><code>");
+        append_escaped(&html, c->values, false);
+        sb_append_cstr(&html, "</code></td></tr>\n");
+        sb_appendf(&plain, "%6s  %s  %s%s%s\n", c->where, c->passed ? "passed" : "FAILED", c->check, *c->values ? "    " : "", c->values);
+    }
+    if (left_out > 0) {
+        const char *more = temp_sprintf("and %zu more check%s, %zu failed", left_out, left_out == 1 ? "" : "s", left_out_failed);
+        sb_appendf(&html, "<tr><td></td><td></td><td colspan=\"2\" style=\"text-align: left\">%s</td></tr>\n", more);
+        sb_appendf(&plain, "        %s\n", more);
+    }
+    sb_append_cstr(&html, "</table>");
+    sb_append_null(&html);
+    sb_append_null(&plain);
+    sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+    append_escaped(&json, html.items, true);
+    sb_append_cstr(&json, "\", \"text/plain\": \"");
+    append_escaped(&json, plain.items, true);
+    sb_append_cstr(&json, "\"}, \"metadata\": {}}");
+    send_frame("display", json.items, json.count);
+    if (!end && failed) {
+        *ok = false;
+        sb_append_cstr(error, summary.items);
+    }
+    sb_free(result);
+    sb_free(summary);
+    sb_free(html);
+    sb_free(plain);
+    sb_free(json);
+    clear_checks();
+}
 #endif
+
+// The name of a test cell, whose first line (after blank ones) is "//%test <name>": "" without one, NULL
+// for any other cell.
+static const char *test_name(const char *code)
+{
+    String_View rest = sv_from_cstr(code), line = {0}, magic = sv_from_cstr("//%test");
+    while (line.count == 0 && rest.count > 0) line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+    if (!sv_starts_with(line, magic) || (line.count > magic.count && !isspace((unsigned char)line.data[magic.count]))) return NULL;
+    String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
+    return temp_sprintf(SV_Fmt, SV_Arg(name));
+}
 
 // A line "//%cc: <compiler>" chooses the compiler for the rest of the session.
 static void choose_compiler(const char *code)
@@ -1141,13 +1299,13 @@ static void keep_cell_messages(String_Builder *log)
 }
 
 // Checks whether the cell is a definition; if not, builds it with build_cc into lib (a statement cell)
-// or exe (a whole program). Compiler messages end up in log.
-static Built build(const char *id, const char *code, const char *lib, const char *exe, String_Builder *log)
+// or exe (a whole program). A test cell is a statement cell. Compiler messages end up in log.
+static Built build(const char *id, const char *code, bool test, const char *lib, const char *exe, String_Builder *log)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
-    bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
+    bool file_scope = !test && write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
     if (interrupted) return CELL_FAILED; // the compiler may have died of it: that says nothing about the cell
-    if (!file_scope) {
+    if (!file_scope && !test) {
         scope_log.count = 0;
         sb_append_buf(&scope_log, log->items, log->count);
     }
@@ -1176,9 +1334,12 @@ static void run_cell(const char *id, const char *code)
     double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
     double use_ms = -1; // resolving the cell's //%use: lines; -1: it has none
     bool ok, retried = false, fell_back = false;
-    const char *built_with = NULL, *used = "";
+    const char *built_with = NULL, *used = "", *test = test_name(code);
     Uses others = {0}, cell_uses = {0};
     choose_compiler(code);
+#ifndef _WIN32
+    clear_checks();
+#endif
 
     // The libraries of the definitions' //%use: lines and of the cell's own, for every compiler call of the cell.
     active_uses(id, &others);
@@ -1202,6 +1363,14 @@ static void run_cell(const char *id, const char *code)
 #endif
     } else if (!uses_ok) {
         ok = false;
+    } else if (test && !*test) {
+        ok = false;
+        sb_append_cstr(&error, "a test cell needs a name: //%test <name>");
+#ifdef _WIN32
+    } else if (test) {
+        ok = false;
+        sb_append_cstr(&error, "test cells need the host process, which Windows does not have yet");
+#endif
     } else if (!plot_lines(sv_from_cstr(code), &(bool){false}, &error)) {
         ok = false;
     } else {
@@ -1210,12 +1379,12 @@ static void run_cell(const char *id, const char *code)
         static size_t libraries = 0;
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
-        Built built = build(id, code, lib, exe, &log);
+        Built built = build(id, code, test != NULL, lib, exe, &log);
         if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) { // TinyCC lacks parts of C, complex numbers for one
             const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
             retried = true;
             build_cc = "cc";
-            built = build(id, code, lib, exe, &log);
+            built = build(id, code, test != NULL, lib, exe, &log);
             fell_back = built != CELL_FAILED;
             const char *reason = built == CELL_DEFINITION ? at_file_scope : as_statement;
             if (built == CELL_DEFINITION)
@@ -1257,6 +1426,7 @@ static void run_cell(const char *id, const char *code)
             if (built == CELL_STATEMENT) {
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
+                if (test || checks.count > 0) show_checks(test, ok ? NULL : cell_end, &ok, &error);
             } else
 #endif
             ok = run_program(exe, &ms[2], &error);
