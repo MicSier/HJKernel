@@ -63,8 +63,9 @@ definition needs `cc`, every cell builds with `cc`. How the kernel treats a cell
   definitions into a shared library that a long-lived host process ([hjhost.c](hjhost.c)) loads and calls.
   Its output reaches the notebook line by line while it runs. (On Windows statement cells still run as a
   program, and their output arrives when they end.)
-* a cell whose first line is `//%test <name>` is a **test cell**: a statement cell, whatever its code, whose
-  checks show in a table under it (see [Test cells](#test-cells-hj_check) below; not on Windows yet).
+* a cell whose first line is `//%test <name> of <cell>` is a **test cell** of the definition cell with the
+  line `//%name: <cell>`: it builds as a statement cell, whatever its code, but starts from the definitions
+  alone and keeps nothing (see [Test cells](#test-cells-hj_check) below; not on Windows yet).
 
 On Linux, globals keep their values from one statement cell to the next: every statement cell gets a new
 library, and the host copies each global whose name and size are unchanged from the previous library into it.
@@ -217,16 +218,33 @@ The same figure gives the same SVG text on every machine, so `tests/test_plot.py
 
 ### Test cells: `HJ_CHECK`
 
-`hj.h` has three checks. Each records its result and returns 1 if it passed; a failed one does not stop
-the cell:
+A test cell tests one definition cell, which names itself with a line `//%name: <name>`:
 
 ```c
-//%test simplify                                       // a test cell
+//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION          // a definition cell
+//%name: cymcalc
+#include "cymcalc.h"
+#include <hj.h>
+static ExprArena a;
+```
+
+```c
+//%test x_plus_x of cymcalc                            // a test cell
+expr_arena_init(&a);                                   // a test sets up all it needs
 expr_symbol(&a, "x"); expr_symbol(&a, "x");
 HJ_CHECK_EQ(expr_to_string(&a, expr_simplify(&a, expr_add(&a, 2))), "(2 * x)");
 HJ_CHECK(a.used > 0);                                  // the condition holds
 HJ_CHECK_NEAR(expr_eval_numeric(&a, expr_pi(&a)), 3.14159265, 1e-8);   // |a - b| <= tol
 ```
+
+A test starts from the definitions, with every global as initialized, whatever statement cells did before:
+the host forks, and the copy loads the test's library, runs it and ends. So a test runs the same in any
+order, and nothing it does is kept, whether it passes, fails, crashes or calls `exit()`. Running the named
+cell again, after an edit say, runs its tests again, and each redraws the table under its own cell. A
+`//%name:` belongs in a definition cell; a name another cell had moves to the cell that ran last with it.
+
+`hj.h` has three checks. Each records its result and returns 1 if it passed; a failed one does not stop
+the cell.
 
 `HJ_CHECK_EQ` compares numbers by value (so `-1` is not `0xffffffffu`, and `1` is `1.0`), strings
 (`char *`) by content and other pointers by address, and shows both values: strings quoted with C's escapes,
@@ -234,12 +252,12 @@ doubles in the fewest digits that read back the same, unsigned numbers from 0x10
 C11's `_Generic`, which TinyCC has; C++ has the other two checks.
 
 Under a cell that made checks comes a table: the line of each check, passed or failed, what it checked and
-its values, below a summary such as `test simplify: 1 of 3 checks failed`. It shows the first 100 checks,
-then only failed ones, up to 1000 rows. A failed check fails the cell with that summary as its error, so
-"Run All" stops there. A test cell's table carries its name and shows even with no checks. If a test cell
-crashes, its summary says how (`test simplify: failed: SIGSEGV (Segmentation fault) after 2 checks`), the
-checks made before the crash stay in the table, and the workspace is as it was before the cell, as after
-any crash.
+its values, below a summary such as `test x_plus_x of cymcalc: 1 of 3 checks failed`. It shows the first
+100 checks, then only failed ones, up to 1000 rows. A failed check fails the cell with that summary as its
+error, so "Run All" stops there; a test run again by its named cell does not fail that cell. A test's
+table shows even with no checks, and if the test does not finish, its summary says why
+(`failed: SIGSEGV (Segmentation fault) after 2 checks`), with the checks made before. Checks work in any
+statement cell; there the table has no name.
 
 Checks reach the kernel through the display pipe, as `check` items that the kernel keeps for the table
 and does not acknowledge, so a check costs about as much as a `write()`. In an application, a failed
@@ -308,7 +326,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
 | [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
-| [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell: passed, failed (the cell goes on) and crashed test cells, rollback after a crash, how values compare and show, NaN, checks in other statement cells, what makes a test cell, HTML escaping, 20000 checks, an application's checks |
+| [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb` and `plots.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new

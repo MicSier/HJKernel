@@ -27,11 +27,14 @@
 // area kept in a global can be updated from a later cell too. In an application, an area is one file.
 //
 // Checks record a result each; a failed one does not stop the cell, but the cell fails, and a table of the
-// cell's checks with their values shows under it. A cell whose first line is "//%test <name>" is a test
-// cell: its table carries the name and shows even with no checks, and if the cell crashes, the table says
-// so and the workspace goes back to before the cell, as for any cell. Each check returns 1 if it passed.
+// cell's checks with their values shows under it. Each check returns 1 if it passed. They belong in test
+// cells, "//%test <name> of <cell>", which test the definition cell with the line "//%name: <cell>": a
+// test starts from the definitions, with their globals as initialized, so it sets up all it needs; nothing
+// it does is kept; and it runs again, redrawing its table, whenever the cell it tests runs.
 //
-//     //%test simplify
+//     //%test x_plus_x of simplify
+//     expr_arena_init(&a);
+//     ...
 //     HJ_CHECK(n > 0);                                 // passes when the condition is true
 //     HJ_CHECK_EQ(expr_to_string(&a, e), "(2 * x)");   // numbers by value, strings (char *) by content,
 //                                                      // other pointers by address
