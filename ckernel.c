@@ -24,10 +24,12 @@
 // A line "//%plot: interactive" in a definition or the cell builds with HJ_PLOT_INTERACTIVE, so that the
 // figures include/hj_plot.h shows carry Vega-Lite as well as SVG.
 //
-// A line "//%name: <name>" names a definition cell. A cell whose first line is "//%test <name> of <cell>"
-// tests the cell so named: it builds as a statement cell, and runs in a copy of the host that loads its
-// library, so it starts from the definitions with their globals as initialized and nothing it does is kept.
-// Running the named cell runs its tests again. The checks a statement cell makes (HJ_CHECK... in
+// A line "//%name: <name>" names a definition or statement cell. A cell whose first line is
+// "//%test <name> of <cell>" tests the cell so named: it builds as a statement cell, and runs in a copy of
+// the host that loads its library, so it starts from the definitions with their globals as initialized and
+// nothing it does is kept. A test of a statement cell runs that cell's code where its line "//%run" stands
+// (first, without one): the lines before set up the state, the lines after check it and see the cell's
+// local variables. Running the named cell runs its tests again. The checks a statement cell makes (HJ_CHECK... in
 // include/hj.h) arrive on the display pipe; when it ends, a table of them shows under it, and a failed one
 // fails it. A test's table has a display id, so that its next run redraws it; it carries the test's name,
 // shows even without checks, and says why the test did not finish, a crash for one.
@@ -159,15 +161,64 @@ static Def *find_named(const char *name)
     return NULL;
 }
 
-// Stores the definition, which takes over uses. A name another definition had is this one's now.
+// Statement cells with a //%name: line, as last built, so that tests can run their code.
+typedef struct { char *id, *name, *code; } NamedCell;
+typedef struct { NamedCell *items; size_t count, capacity; } NamedCells;
+static NamedCells named_cells = {0};
+
+static NamedCell *find_named_cell(const char *name)
+{
+    for (size_t i = 0; i < named_cells.count; i++)
+        if (strcmp(named_cells.items[i].name, name) == 0) return &named_cells.items[i];
+    return NULL;
+}
+
+static void remove_named_cell(NamedCell *c)
+{
+    if (!c) return;
+    free(c->id); free(c->name); free(c->code);
+    memmove(c, c + 1, (size_t)(named_cells.items + named_cells.count - (c + 1)) * sizeof(NamedCell));
+    named_cells.count--;
+}
+
+static NamedCell *named_cell_of(const char *id)
+{
+    for (size_t i = 0; i < named_cells.count; i++)
+        if (strcmp(named_cells.items[i].id, id) == 0) return &named_cells.items[i];
+    return NULL;
+}
+
+// The cell with this id takes the name: a definition or statement cell that had it loses it, and says so.
+static void take_name(const char *id, const char *name)
+{
+    Def *d = find_named(name);
+    NamedCell *c = find_named_cell(name);
+    if (d && strcmp(d->id, id) != 0) {
+        free(d->name);
+        d->name = NULL;
+    } else if (c && strcmp(c->id, id) != 0) {
+        remove_named_cell(c);
+    } else {
+        return;
+    }
+    send_text("stderr", temp_sprintf("note: //%%name: %s names this cell now, no longer the one it named\n", name));
+}
+
+// Stores a named statement cell's code under its name.
+static void set_named_cell(const char *id, const char *name, const char *code)
+{
+    take_name(id, name);
+    remove_named_cell(named_cell_of(id));
+    NamedCell c = { copy(id), copy(name), copy(code) };
+    da_append(&named_cells, c);
+}
+
+// Stores the definition, which takes over uses. A name another cell had is this one's now.
 static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, const char *name)
 {
-    Def *d = find_def(id), *other = name ? find_named(name) : NULL;
-    if (other && other != d) {
-        free(other->name);
-        other->name = NULL;
-        send_text("stderr", temp_sprintf("note: //%%name: %s names this cell now, no longer the one it named\n", name));
-    }
+    remove_named_cell(named_cell_of(id));
+    if (name) take_name(id, name);
+    Def *d = find_def(id);
     if (d) {
         free(d->code);
         free(d->name);
@@ -1339,6 +1390,23 @@ static bool test_line(const char *code, const char **name, const char **of)
     return true;
 }
 
+// The code a test cell builds: for a test of a named statement cell, that cell's code goes where the test's
+// line "//%run" stands, or first when there is none, under #line directives that name it in messages.
+static const char *test_code(const char *code, const char *of)
+{
+    NamedCell *c = find_named_cell(of);
+    if (!c) return code;
+    String_View rest = sv_from_cstr(code);
+    for (size_t number = 1; rest.count > 0; number++) {
+        const char *start = rest.data;
+        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (sv_eq(line, sv_from_cstr("//%run")) || sv_starts_with(line, sv_from_cstr("//%run ")))
+            return temp_sprintf("%.*s#line 1 \"%s\"\n%s\n#line %zu \"cell\"\n%.*s", (int)(start - code), code, of, c->code,
+                                number + 1, (int)rest.count, rest.data);
+    }
+    return temp_sprintf("#line 1 \"%s\"\n%s\n#line 1 \"cell\"\n%s", of, c->code, code);
+}
+
 // Test cells as last run, so that running the cell they test runs them again.
 typedef struct { char *id, *name, *of, *code, *display; } Test; // display: the display id of its table
 typedef struct { Test *items; size_t count, capacity; } Tests;
@@ -1456,7 +1524,7 @@ static Built build(const char *id, const char *code, bool test, const char *lib,
 static size_t libraries = 0;
 
 #ifndef _WIN32
-// Runs the tests of the definition named name again, after it ran: each redraws the table under its own
+// Runs the tests of the cell named name again, after it ran: each redraws the table under its own
 // cell. That cell's run gave the table a display id; a test that no longer builds says so in it.
 static void retest(const char *name)
 {
@@ -1468,10 +1536,11 @@ static void retest(const char *name)
         bool ok = false;
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *title = temp_sprintf("%s of %s", t->name, t->of);
         build_cc = is_tcc(session_cc) && defs_need_cc(t->id) ? "cc" : session_cc;
-        Built built = build(t->id, t->code, true, lib, NULL, &log);
+        const char *code = test_code(t->code, t->of);
+        Built built = build(t->id, code, true, lib, NULL, &log);
         if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) {
             build_cc = "cc";
-            built = build(t->id, t->code, true, lib, NULL, &log);
+            built = build(t->id, code, true, lib, NULL, &log);
         }
         clear_checks();
         if (built == CELL_STATEMENT) {
@@ -1528,9 +1597,9 @@ static void run_cell(const char *id, const char *code)
     } else if (is_test && (!*test || !*of)) {
         ok = false;
         sb_append_cstr(&error, "a test cell names itself and the cell it tests: //%test <name> of <cell>");
-    } else if (is_test && !find_named(of)) {
+    } else if (is_test && !find_named(of) && !find_named_cell(of)) {
         ok = false;
-        sb_appendf(&error, "no cell is named %s: a definition cell takes that name with a line //%%name: %s", of, of);
+        sb_appendf(&error, "no cell is named %s: a definition or statement cell takes that name with a line //%%name: %s", of, of);
 #ifdef _WIN32
     } else if (is_test) {
         ok = false;
@@ -1545,12 +1614,13 @@ static void run_cell(const char *id, const char *code)
         // The function's name shows in compiler messages, so it is the same in every library.
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
-        Built built = build(id, code, is_test, lib, exe, &log);
+        const char *build_code = is_test ? test_code(code, of) : code;
+        Built built = build(id, build_code, is_test, lib, exe, &log);
         if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) { // TinyCC lacks parts of C, complex numbers for one
             const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
             retried = true;
             build_cc = "cc";
-            built = build(id, code, is_test, lib, exe, &log);
+            built = build(id, build_code, is_test, lib, exe, &log);
             fell_back = built != CELL_FAILED;
             const char *reason = built == CELL_DEFINITION ? at_file_scope : as_statement;
             if (built == CELL_DEFINITION)
@@ -1574,9 +1644,9 @@ static void run_cell(const char *id, const char *code)
             ok = false;
             sb_append_cstr(&error, "a //%use: line belongs in a definition cell, which keeps it for the cells after it");
         }
-        if (ok && built != CELL_DEFINITION && name) {
+        if (ok && (built == CELL_PROGRAM || is_test) && name) {
             ok = false;
-            sb_append_cstr(&error, "a //%name: line belongs in a definition cell");
+            sb_append_cstr(&error, "a //%name: line belongs in a definition or statement cell");
         }
         if (ok && built == CELL_DEFINITION) {
             bool again = find_def(id) != NULL;
@@ -1595,6 +1665,7 @@ static void run_cell(const char *id, const char *code)
 #endif
         } else if (ok) {
             remove_def(id);
+            if (built != CELL_STATEMENT || is_test) remove_named_cell(named_cell_of(id));
 #ifndef _WIN32
             if (built == CELL_STATEMENT && is_test) {
                 const char *display = set_test(id, test, of, code)->display;
@@ -1602,9 +1673,12 @@ static void run_cell(const char *id, const char *code)
                 delete_file(lib);
                 show_checks(temp_sprintf("%s of %s", test, of), ok ? NULL : cell_end, display, &ok, &error);
             } else if (built == CELL_STATEMENT) {
+                if (name) set_named_cell(id, name, code);
+                else      remove_named_cell(named_cell_of(id));
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
                 if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
+                if (name && !interrupted) retest(name);
             } else
 #endif
             ok = run_program(exe, &ms[2], &error);

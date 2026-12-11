@@ -63,9 +63,9 @@ definition needs `cc`, every cell builds with `cc`. How the kernel treats a cell
   definitions into a shared library that a long-lived host process ([hjhost.c](hjhost.c)) loads and calls.
   Its output reaches the notebook line by line while it runs. (On Windows statement cells still run as a
   program, and their output arrives when they end.)
-* a cell whose first line is `//%test <name> of <cell>` is a **test cell** of the definition cell with the
-  line `//%name: <cell>`: it builds as a statement cell, whatever its code, but starts from the definitions
-  alone and keeps nothing (see [Test cells](#test-cells-hj_check) below; not on Windows yet).
+* a cell whose first line is `//%test <name> of <cell>` is a **test cell** of the definition or statement
+  cell with the line `//%name: <cell>`: it builds as a statement cell, whatever its code, but starts from the
+  definitions alone and keeps nothing (see [Test cells](#test-cells-hj_check) below; not on Windows yet).
 
 On Linux, globals keep their values from one statement cell to the next: every statement cell gets a new
 library, and the host copies each global whose name and size are unchanged from the previous library into it.
@@ -220,7 +220,7 @@ The same figure gives the same SVG text on every machine, so `tests/test_plot.py
 
 ### Test cells: `HJ_CHECK`
 
-A test cell tests one definition cell, which names itself with a line `//%name: <name>`:
+A test cell tests one definition or statement cell, which names itself with a line `//%name: <name>`:
 
 ```c
 //%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION          // a definition cell
@@ -243,7 +243,27 @@ A test starts from the definitions, with every global as initialized, whatever s
 the host forks, and the copy loads the test's library, runs it and ends. So a test runs the same in any
 order, and nothing it does is kept, whether it passes, fails, crashes or calls `exit()`. Running the named
 cell again, after an edit say, runs its tests again, and each redraws the table under its own cell. A
-`//%name:` belongs in a definition cell; a name another cell had moves to the cell that ran last with it.
+`//%name:` belongs in a definition or statement cell; a name another cell had moves to the cell that ran
+last with it.
+
+A test of a statement cell runs that cell's code where the test's line `//%run` stands: the lines before it
+set up the state the cell needs, the lines after it check what the cell did, and can use the cell's local
+variables. Without a `//%run` line the cell runs first. Compiler messages about the cell's lines name it
+(`add:2:5: error: ...`).
+
+```c
+//%name: exp_zero                                      // a statement cell
+expr_symbol(&a, "x"); expr_symbol(&a, "x"); expr_number(&a, "-1");
+expr_mul(&a, 2); expr_add(&a, 2);
+one = expr_simplify(&a, expr_func(&a, FUNC_EXP));
+```
+
+```c
+//%test simplifies of exp_zero
+expr_arena_init(&a);                                   // setup
+//%run
+HJ_CHECK_EQ(expr_to_string(&a, one), "1");             // checks
+```
 
 `hj.h` has three checks. Each records its result and returns 1 if it passed; a failed one does not stop
 the cell.
@@ -328,7 +348,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
 | [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
-| [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
+| [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb` and `plots.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new

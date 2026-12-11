@@ -1,7 +1,8 @@
 """Checks and test cells: HJ_CHECK, HJ_CHECK_EQ and HJ_CHECK_NEAR in include/hj.h record each result, and the C
 kernel shows a cell's checks in a table under it. A test cell, "//%test <name> of <cell>", tests the definition
-cell named <cell> ("//%name: <cell>"): it starts from the definitions with their globals as initialized, keeps
-nothing, and runs again, redrawing its table, whenever that cell runs. Tests that build cells run once with tcc
+or statement cell named <cell> ("//%name: <cell>"): it starts from the definitions with their globals as
+initialized, keeps nothing, and runs again, redrawing its table, whenever that cell runs. A test of a statement
+cell runs that cell's code where its line "//%run" stands, or first. Tests that build cells run once with tcc
 and once with cc."""
 import os
 import subprocess
@@ -117,7 +118,30 @@ def test_names(kernel):
     assert tables(kernel.ok("//%name: f2\nint a;", "first")) == []
     assert tables(test)
     assert kernel.fails("//%name: two words\nint c;").evalue == "a //%name: line needs a name of letters, digits, _ and -"
-    assert kernel.fails("//%name: s\nint c = 1; c++;").evalue == "a //%name: line belongs in a definition cell"
+    assert kernel.fails("//%name: s\nint main(void) { return 0; }").evalue == \
+        "a //%name: line belongs in a definition or statement cell"
+    assert kernel.fails("//%test t of f\n//%name: s\nHJ_CHECK(1);").evalue == \
+        "a //%name: line belongs in a definition or statement cell"
+
+
+@pytest.mark.linux
+def test_a_test_of_a_statement_cell_runs_it_between_setup_and_checks(kernel):
+    """The named cell's code runs where the test's line //%run stands, in a fresh state: the lines before set
+    up, the lines after check and see the cell's locals. Without //%run the cell runs first. Running the named
+    cell again runs its tests with its new code; compiler messages name the tested cell's lines."""
+    kernel.ok(BASE + "\nint total = 0;")
+    kernel.ok("total = 1000;")  # the session's state, which tests do not see
+    kernel.ok("//%name: add\nint before = total;\ntotal += 5;", "add")
+    cell = kernel.ok("//%test adds of add\ntotal = 10;\n//%run\nHJ_CHECK_EQ(before, 10);\nHJ_CHECK_EQ(total, 15);", "t1")
+    assert table(cell)[0][0] == "test adds of add: 2 checks passed"
+    cell = kernel.ok("//%test alone of add\nHJ_CHECK_EQ(total, 5);", "t2")
+    assert table(cell)[0][0] == "test alone of add: 1 check passed"
+    again = kernel.ok("//%name: add\nint before = total;\ntotal += 6;", "add")
+    assert [lines[0] for _, _, lines, _ in tables(again)] == \
+        ["test adds of add: 1 of 2 checks failed", "test alone of add: 1 of 1 check failed"]
+    assert kernel.ok('printf("%d\\n", total);').stdout == "1011\n"  # the named cell ran in the session twice
+    clash = kernel.fails("//%test clash of add\nint before = 1;\n//%run\nHJ_CHECK(1);", "t3")
+    assert "add:2:5: error: redefinition of" in clash.evalue and "cell:2:5" in clash.evalue
 
 
 @pytest.mark.posix
@@ -127,7 +151,7 @@ def test_what_makes_a_test_cell(kernel):
     assert kernel.fails("//%test\nHJ_CHECK(1);").evalue == usage
     assert kernel.fails("//%test lonely\nHJ_CHECK(1);").evalue == usage
     assert kernel.fails("//%test t of nobody\nHJ_CHECK(1);").evalue == \
-        "no cell is named nobody: a definition cell takes that name with a line //%name: nobody"
+        "no cell is named nobody: a definition or statement cell takes that name with a line //%name: nobody"
     # after blank lines too; the last " of " separates; a statement cell even when its code would do at
     # file scope, so x is local
     assert table(kernel.ok("\n\n  //%test   one of two of base  \nint x = 1; (void)x;"))[0] == \
