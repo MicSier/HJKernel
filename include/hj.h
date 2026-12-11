@@ -26,11 +26,29 @@
 // The first item put into an area appears where it is shown, as any item does; later ones replace it. An
 // area kept in a global can be updated from a later cell too. In an application, an area is one file.
 //
+// Checks record a result each; a failed one does not stop the cell, but the cell fails, and a table of the
+// cell's checks with their values shows under it. Each check returns 1 if it passed. They belong in test
+// cells, "//%test <name> of <cell>", which test the definition cell with the line "//%name: <cell>": a
+// test starts from the definitions, with their globals as initialized, so it sets up all it needs; nothing
+// it does is kept; and it runs again, redrawing its table, whenever the cell it tests runs.
+//
+//     //%test x_plus_x of simplify
+//     expr_arena_init(&a);
+//     ...
+//     HJ_CHECK(n > 0);                                 // passes when the condition is true
+//     HJ_CHECK_EQ(expr_to_string(&a, e), "(2 * x)");   // numbers by value, strings (char *) by content,
+//                                                      // other pointers by address
+//     HJ_CHECK_NEAR(sum, 1.0 / 3, 1e-12);              // |a - b| <= tol
+//
+// HJ_CHECK_EQ needs C11's _Generic (TinyCC has it); C++ has the other two. In an application, a failed
+// check prints its file, line and values to stderr.
+//
 // Inside the kernel, the host passes two file descriptors in HJ_DISPLAY="<display> <ack>". An item goes
 // to the first as a frame "display <length> <token>\n<JSON>", the JSON being the content of Jupyter's
 // display_data message; the kernel answers "<token>\n" on the second once the notebook has it, and only
-// then does the cell go on. Programs a cell starts inherit both, so their items show under the cell too.
-// Show items from one thread at a time.
+// then does the cell go on. A check goes there as "check <length> -\n<1|0>\0<file>\0<line>\0<check>\0<values>\0",
+// with no answer. Programs a cell starts inherit both, so their items and checks show under the cell too.
+// Show items and make checks from one thread at a time.
 #ifndef HJ_H
 #define HJ_H
 
@@ -52,6 +70,29 @@ void hj_png(const unsigned char *rgba, int width, int height); // image/png of 8
 typedef struct { char id[80], file[64]; } hj_area; // a place under the cell that redraws in place
 hj_area hj_display_open(void);          // a new area; it shows nothing until an item goes into it
 void hj_display_update(hj_area *area);  // the next item replaces what the area shows
+
+#define HJ_CHECK(cond) hj__check(__FILE__, __LINE__, #cond, (cond) ? 1 : 0)
+#define HJ_CHECK_NEAR(a, b, tol) hj__check_near(__FILE__, __LINE__, #a, #b, #tol, (a), (b), (tol))
+#ifndef __cplusplus
+#  define HJ_CHECK_EQ(a, b) hj__check_eq(__FILE__, __LINE__, #a, #b, HJ__VALUE(a), HJ__VALUE(b))
+#  define HJ__VALUE(x) _Generic((x), _Bool: hj__v_int, char: hj__v_int, signed char: hj__v_int,          \
+        short: hj__v_int, int: hj__v_int, long: hj__v_int, long long: hj__v_int, unsigned char: hj__v_uint, \
+        unsigned short: hj__v_uint, unsigned: hj__v_uint, unsigned long: hj__v_uint,                        \
+        unsigned long long: hj__v_uint, float: hj__v_double, double: hj__v_double, long double: hj__v_double, \
+        char *: hj__v_string, const char *: hj__v_string, default: hj__v_pointer)(x)
+#endif
+
+// For the checks' macros.
+typedef struct { int kind; long long i; unsigned long long u; double d; const void *p; } hj__value;
+hj__value hj__v_int(long long v);
+hj__value hj__v_uint(unsigned long long v);
+hj__value hj__v_double(double v);
+hj__value hj__v_string(const char *v);
+hj__value hj__v_pointer(const void *v);
+int hj__check(const char *file, int line, const char *cond, int passed);
+int hj__check_eq(const char *file, int line, const char *a_text, const char *b_text, hj__value a, hj__value b);
+int hj__check_near(const char *file, int line, const char *a_text, const char *b_text, const char *tol_text,
+                   double a, double b, double tol);
 
 #ifdef __cplusplus
 }
@@ -302,5 +343,141 @@ hj_area hj_display_open(void)
 }
 
 void hj_display_update(hj_area *area) { hj__next_area = area; }
+
+enum { HJ__INT, HJ__UINT, HJ__DOUBLE, HJ__STRING, HJ__POINTER };
+
+hj__value hj__v_int(long long v) { hj__value x = { HJ__INT, v, 0, 0, NULL }; return x; }
+hj__value hj__v_uint(unsigned long long v) { hj__value x = { HJ__UINT, 0, v, 0, NULL }; return x; }
+hj__value hj__v_double(double v) { hj__value x = { HJ__DOUBLE, 0, 0, v, NULL }; return x; }
+hj__value hj__v_string(const char *v) { hj__value x = { HJ__STRING, 0, 0, 0, v }; return x; }
+hj__value hj__v_pointer(const void *v) { hj__value x = { HJ__POINTER, 0, 0, 0, v }; return x; }
+
+// The shortest of %.15g, %.16g and %.17g that reads back as the same number: 0.1, 0.30000000000000004.
+// A NaN is "nan" whatever its sign bit (TinyCC's NAN has it set).
+static void hj__double_text(char *s, size_t size, double v)
+{
+    if (v != v) { snprintf(s, size, "nan"); return; }
+    for (int digits = 15; digits <= 17; digits++) {
+        snprintf(s, size, "%.*g", digits, v);
+        if (strtod(s, NULL) == v) return;
+    }
+}
+
+// A value as a check's table shows it: strings quoted, with C's escapes, cut after 200 bytes; unsigned
+// numbers from 0x10000 on in hex too.
+static void hj__value_text(hj__buf *b, hj__value v)
+{
+    char s[64];
+    if (v.kind == HJ__STRING && v.p) {
+        const unsigned char *p = (const unsigned char *)v.p;
+        size_t i = 0;
+        hj__puts(b, "\"");
+        for (; p[i] && i < 200; i++) {
+            if (p[i] == '"' || p[i] == '\\') { s[0] = '\\'; s[1] = (char)p[i]; hj__put(b, s, 2); }
+            else if (p[i] == '\n') hj__puts(b, "\\n");
+            else if (p[i] == '\t') hj__puts(b, "\\t");
+            else if (p[i] < 0x20 || p[i] == 0x7f) { snprintf(s, sizeof s, "\\x%02x", p[i]); hj__puts(b, s); }
+            else hj__put(b, &p[i], 1);
+        }
+        hj__puts(b, p[i] ? "\"..." : "\"");
+        return;
+    }
+    if (v.kind == HJ__INT) snprintf(s, sizeof s, "%lld", v.i);
+    else if (v.kind == HJ__UINT && v.u >= 0x10000) snprintf(s, sizeof s, "%llu (0x%llx)", v.u, v.u);
+    else if (v.kind == HJ__UINT) snprintf(s, sizeof s, "%llu", v.u);
+    else if (v.kind == HJ__DOUBLE) hj__double_text(s, sizeof s, v.d);
+    else if (v.p) snprintf(s, sizeof s, "%p", v.p);
+    else snprintf(s, sizeof s, "NULL");
+    hj__puts(b, s);
+}
+
+// Strings by content; a pointer against anything else by its address; numbers by value, so that -1 is not
+// 0xffffffffu and 1 is 1.0.
+static int hj__equal(hj__value a, hj__value b)
+{
+    if (a.kind == HJ__STRING && b.kind == HJ__STRING)
+        return a.p && b.p ? strcmp((const char *)a.p, (const char *)b.p) == 0 : a.p == b.p;
+    if (a.kind >= HJ__STRING) { a.kind = HJ__UINT; a.u = (unsigned long long)(size_t)a.p; }
+    if (b.kind >= HJ__STRING) { b.kind = HJ__UINT; b.u = (unsigned long long)(size_t)b.p; }
+    if (a.kind == HJ__DOUBLE || b.kind == HJ__DOUBLE) {
+        double x = a.kind == HJ__DOUBLE ? a.d : a.kind == HJ__INT ? (double)a.i : (double)a.u;
+        double y = b.kind == HJ__DOUBLE ? b.d : b.kind == HJ__INT ? (double)b.i : (double)b.u;
+        return x == y;
+    }
+    if (a.kind == b.kind) return a.kind == HJ__INT ? a.i == b.i : a.u == b.u;
+    long long i = a.kind == HJ__INT ? a.i : b.i;
+    return i >= 0 && (unsigned long long)i == (a.kind == HJ__INT ? b.u : a.u);
+}
+
+// One check: to the kernel, which shows the cell's checks once it ends; elsewhere, if it failed, to stderr.
+static int hj__record(const char *file, int line, const char *check, const char *values, int passed)
+{
+#ifndef _WIN32
+    int display = -1, ack = -1;
+    const char *fds = getenv("HJ_DISPLAY");
+    if (fds && sscanf(fds, "%d %d", &display, &ack) == 2) {
+        char number[32];
+        hj__buf payload = { NULL, 0, 0 }, frame = { NULL, 0, 0 };
+        snprintf(number, sizeof number, "%d", line);
+        const char *fields[5] = { passed ? "1" : "0", file, number, check, values };
+        for (int i = 0; i < 5; i++) hj__put(&payload, fields[i], strlen(fields[i]) + 1); // with its NUL
+        snprintf(number, sizeof number, "%zu", payload.size);
+        hj__puts(&frame, "check ");
+        hj__puts(&frame, number);
+        hj__puts(&frame, " -\n");
+        hj__put(&frame, payload.data, payload.size);
+        hj__write_all(display, frame.data, frame.size); // one write: checks from a program the cell started do not mix in
+        free(payload.data);
+        free(frame.data);
+        return passed;
+    }
+#endif
+    if (!passed) fprintf(stderr, "%s:%d: check failed: %s%s%s\n", file, line, check, *values ? ": " : "", values);
+    return passed;
+}
+
+int hj__check(const char *file, int line, const char *cond, int passed) { return hj__record(file, line, cond, "", passed); }
+
+int hj__check_eq(const char *file, int line, const char *a_text, const char *b_text, hj__value a, hj__value b)
+{
+    int passed = hj__equal(a, b);
+    hj__buf check = { NULL, 0, 0 }, values = { NULL, 0, 0 };
+    hj__puts(&check, a_text);
+    hj__puts(&check, " == ");
+    hj__puts(&check, b_text);
+    hj__value_text(&values, a);
+    hj__puts(&values, passed ? " == " : " != ");
+    hj__value_text(&values, b);
+    hj__record(file, line, check.data, values.data, passed);
+    free(check.data);
+    free(values.data);
+    return passed;
+}
+
+int hj__check_near(const char *file, int line, const char *a_text, const char *b_text, const char *tol_text,
+                   double a, double b, double tol)
+{
+    double difference = a > b ? a - b : b - a; // NaN when either is
+    int passed = difference <= tol;
+    char x[32], y[32], d[32], t[32];
+    hj__buf check = { NULL, 0, 0 }, values = { NULL, 0, 0 };
+    hj__double_text(x, sizeof x, a);
+    hj__double_text(y, sizeof y, b);
+    if (difference != difference) snprintf(d, sizeof d, "nan");
+    else snprintf(d, sizeof d, "%.3g", difference);
+    snprintf(t, sizeof t, "%g", tol);
+    hj__puts(&check, "|");
+    hj__puts(&check, a_text);
+    hj__puts(&check, " - ");
+    hj__puts(&check, b_text);
+    hj__puts(&check, "| <= ");
+    hj__puts(&check, tol_text);
+    const char *parts[8] = { x, " and ", y, ": difference ", d, passed ? " <= " : " > ", t, "" };
+    for (int i = 0; i < 8; i++) hj__puts(&values, parts[i]);
+    hj__record(file, line, check.data, values.data, passed);
+    free(check.data);
+    free(values.data);
+    return passed;
+}
 
 #endif // HJ_IMPLEMENTATION

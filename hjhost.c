@@ -11,6 +11,7 @@
 //                                                   error "<message>", back "<how>" or ended "<how>"
 //   undo ""                                     ->  back "exit 0" or error "<message>"
 //   use "<library>\n<library>\n..."             ->  ok "" or error "<message>"
+//   test "<library path>\n<function>"           ->  ok "<load ms> <run ms> <result>", back "<how>" or error "<message>"
 //
 // The function has the type int f(void); ckernel reports a result other than 0 like a program's exit
 // code. Each line of copies, "<from> <to> <size>" in hex, copies a global from the library loaded
@@ -30,6 +31,10 @@
 //
 // use comes first, before any cell: it loads the libraries of the notebook's //%use: lines for good, with
 // their symbols visible to every library loaded after them.
+//
+// test runs a test cell in a copy of the host that ends with it: the copy loads the library, so the
+// test sees its globals as initialized, and nothing it does reaches the host, whether it returns, crashes
+// or calls exit(). back "<how>" says how a test that did not return ended.
 //
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. Interrupts
 // (SIGINT) are ignored except while a cell runs.
@@ -58,6 +63,8 @@
 static struct { pid_t host, checkpoints[KEEP + 1]; int count; } *chain;
 static char *current; // load address of the library loaded last, which holds the globals' values
 static pid_t dropped; // the checkpoint commit() ended, 0 if none
+// What the copy that ran a test tells the host (shared memory).
+static struct { int returned, result; double load_ms, run_ms; char error[1024]; } *report;
 
 static double now_ms(void)
 {
@@ -218,6 +225,52 @@ static void run(char *payload)
            chain->count, (int)dropped);
 }
 
+static void test(char *payload)
+{
+    char *function = strchr(payload, '\n');
+    int n = threads();
+    if (!function) {
+        answer("error", "hjhost: malformed test command");
+        return;
+    }
+    *function++ = '\0';
+    if (n > 1) { // the copy would have only the forking thread, and maybe a lock another one held
+        answer("error", "the host has %d threads, so a test cannot run in a copy of it", n);
+        return;
+    }
+    memset(report, 0, sizeof *report);
+    double start = now_ms();
+    pid_t child = fork();
+    if (child < 0) {
+        answer("error", "fork failed (%s)", strerror(errno));
+        return;
+    }
+    if (child == 0) {
+        void *lib = dlopen(payload, RTLD_NOW | RTLD_LOCAL);
+        int (*cell)(void) = lib ? (int (*)(void))dlsym(lib, function) : NULL;
+        if (!cell) {
+            snprintf(report->error, sizeof report->error, "%s", dlerror());
+            _exit(0);
+        }
+        double loaded = now_ms();
+        signal(SIGINT, SIG_DFL);
+        report->result = cell();
+        report->run_ms = now_ms() - loaded;
+        report->load_ms = loaded - start;
+        fflush(stdout);
+        fflush(stderr);
+        report->returned = 1;
+        _exit(0);
+    }
+    int status;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) _exit(1);
+    if (report->error[0])          answer("error", "%s", report->error);
+    else if (report->returned)     answer("ok", "%.3f %.3f %d", report->load_ms, report->run_ms, report->result);
+    else if (WIFSIGNALED(status))  answer("back", "signal %d", WTERMSIG(status));
+    else                           answer("back", "exit %d", WEXITSTATUS(status));
+}
+
 static void use(char *libraries)
 {
     for (char *path = strtok(libraries, "\n"); path; path = strtok(NULL, "\n"))
@@ -235,13 +288,15 @@ int main(void)
     fcntl(COMMANDS, F_SETFD, FD_CLOEXEC); // programs a cell starts must not keep the pipes open
     fcntl(ANSWERS, F_SETFD, FD_CLOEXEC);
     chain = mmap(NULL, sizeof *chain, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (chain == MAP_FAILED) return 1;
+    report = mmap(NULL, sizeof *report, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (chain == MAP_FAILED || report == MAP_FAILED) return 1;
     chain->host = getpid();
 
     char tag[32], *payload;
     while ((payload = read_command(tag))) {
         if (strcmp(tag, "run") == 0) run(payload);
         else if (strcmp(tag, "use") == 0) use(payload);
+        else if (strcmp(tag, "test") == 0) test(payload);
         else if (strcmp(tag, "undo") == 0 && chain->count == 0) answer("error", "nothing to undo");
         else if (strcmp(tag, "undo") == 0) _exit(0); // the newest checkpoint takes over and answers
         free(payload);

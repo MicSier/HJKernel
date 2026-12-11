@@ -17,11 +17,22 @@
 // definition needs cc, every cell builds with cc.
 //
 // Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
-// linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
+// linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp". A magic
+// line may end with a comment, from whitespace and "//" on (next_line()).
 // A line "//%time" in a cell prints how long it took to build, load, fork and run. Lines "//%use: ..." in
 // a definition name libraries built once, which every later build links and the host loads (see Dependencies).
 // A line "//%plot: interactive" in a definition or the cell builds with HJ_PLOT_INTERACTIVE, so that the
 // figures include/hj_plot.h shows carry Vega-Lite as well as SVG.
+//
+// A line "//%name: <name>" names a definition or statement cell. A cell whose first line is
+// "//%test <name> of <cell>" tests the cell so named: it builds as a statement cell, and runs in a copy of
+// the host that loads its library, so it starts from the definitions with their globals as initialized and
+// nothing it does is kept. A test of a statement cell runs that cell's code where its line "//%run" stands
+// (first, without one): the lines before set up the state, the lines after check it and see the cell's
+// local variables. Running the named cell runs its tests again. The checks a statement cell makes (HJ_CHECK... in
+// include/hj.h) arrive on the display pipe; when it ends, a table of them shows under it, and a failed one
+// fails it. A test's table has a display id, so that its next run redraws it; it carries the test's name,
+// shows even without checks, and says why the test did not finish, a crash for one.
 #define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
@@ -52,7 +63,8 @@
 
 typedef struct { char *spec, *path, *cflags; bool system, built; } Use; // a //%use: line, its library, its headers' flags
 typedef struct { Use *items; size_t count, capacity; } Uses;
-typedef struct { char *id, *code; bool needs_cc; Uses uses; } Def; // needs_cc: TinyCC rejected it, cc did not
+typedef struct { char *id, *code, *name; bool needs_cc; Uses uses; } Def; // needs_cc: TinyCC rejected it, cc did not;
+                                                                   // name: of its //%name: line, or NULL
 typedef struct { Def *items; size_t count, capacity; } Defs;
 typedef struct { char *name; size_t addr, size; } Global; // addr: where it is in its library
 typedef struct { Global *items; size_t count, capacity; } Globals;
@@ -141,20 +153,85 @@ static void add_uses(Uses *to, const Uses *from)
     if (from->count > 0) da_append_many(to, from->items, from->count);
 }
 
-// Stores the definition, which takes over uses.
-static void set_def(const char *id, const char *code, bool needs_cc, Uses uses)
+// The definition with this //%name:, or NULL.
+static Def *find_named(const char *name)
 {
+    for (size_t i = 0; i < defs.count; i++)
+        if (defs.items[i].name && strcmp(defs.items[i].name, name) == 0) return &defs.items[i];
+    return NULL;
+}
+
+// Statement cells with a //%name: line, as last built, so that tests can run their code.
+typedef struct { char *id, *name, *code; } NamedCell;
+typedef struct { NamedCell *items; size_t count, capacity; } NamedCells;
+static NamedCells named_cells = {0};
+
+static NamedCell *find_named_cell(const char *name)
+{
+    for (size_t i = 0; i < named_cells.count; i++)
+        if (strcmp(named_cells.items[i].name, name) == 0) return &named_cells.items[i];
+    return NULL;
+}
+
+static void remove_named_cell(NamedCell *c)
+{
+    if (!c) return;
+    free(c->id); free(c->name); free(c->code);
+    memmove(c, c + 1, (size_t)(named_cells.items + named_cells.count - (c + 1)) * sizeof(NamedCell));
+    named_cells.count--;
+}
+
+static NamedCell *named_cell_of(const char *id)
+{
+    for (size_t i = 0; i < named_cells.count; i++)
+        if (strcmp(named_cells.items[i].id, id) == 0) return &named_cells.items[i];
+    return NULL;
+}
+
+// The cell with this id takes the name: a definition or statement cell that had it loses it, and says so.
+static void take_name(const char *id, const char *name)
+{
+    Def *d = find_named(name);
+    NamedCell *c = find_named_cell(name);
+    if (d && strcmp(d->id, id) != 0) {
+        free(d->name);
+        d->name = NULL;
+    } else if (c && strcmp(c->id, id) != 0) {
+        remove_named_cell(c);
+    } else {
+        return;
+    }
+    send_text("stderr", temp_sprintf("note: //%%name: %s names this cell now, no longer the one it named\n", name));
+}
+
+// Stores a named statement cell's code under its name.
+static void set_named_cell(const char *id, const char *name, const char *code)
+{
+    take_name(id, name);
+    remove_named_cell(named_cell_of(id));
+    NamedCell c = { copy(id), copy(name), copy(code) };
+    da_append(&named_cells, c);
+}
+
+// Stores the definition, which takes over uses. A name another cell had is this one's now.
+static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, const char *name)
+{
+    remove_named_cell(named_cell_of(id));
+    if (name) take_name(id, name);
     Def *d = find_def(id);
     if (d) {
         free(d->code);
+        free(d->name);
         free_uses(&d->uses);
         d->code = copy(code);
         d->needs_cc = needs_cc;
         d->uses = uses;
     } else {
-        Def new_def = { copy(id), copy(code), needs_cc, uses };
+        Def new_def = { copy(id), copy(code), NULL, needs_cc, uses };
         da_append(&defs, new_def);
+        d = &defs.items[defs.count - 1];
     }
+    d->name = name ? copy(name) : NULL;
 }
 
 static void remove_def(const char *id)
@@ -163,6 +240,7 @@ static void remove_def(const char *id)
     if (!d) return;
     free(d->id);
     free(d->code);
+    free(d->name);
     free_uses(&d->uses);
     memmove(d, d + 1, (size_t)(defs.items + defs.count - (d + 1)) * sizeof(Def));
     defs.count--;
@@ -244,6 +322,18 @@ static bool write_prefix(const char *path, const char *id, bool with_it)
     return write_entire_file(path, source.items, source.count);
 }
 
+// The next line of rest, trimmed. A magic line ("//%...") ends before a comment after it, which begins at
+// whitespace and "//": "//%cflags: -I.   // the headers next to the notebook".
+static String_View next_line(String_View *rest)
+{
+    String_View line = sv_trim(sv_chop_by_delim(rest, '\n'));
+    if (!sv_starts_with(line, sv_from_cstr("//%"))) return line;
+    for (size_t i = 3; i + 1 < line.count; i++)
+        if (line.data[i] == '/' && line.data[i + 1] == '/' && isspace((unsigned char)line.data[i - 1]))
+            return sv_trim(sv_from_parts(line.data, i));
+    return line;
+}
+
 // True if a line of code starts with magic, e.g. "//%time".
 static bool has_magic(const char *code, const char *magic)
 {
@@ -259,7 +349,7 @@ static bool plot_lines(String_View code, bool *interactive, String_Builder *erro
     String_View magic = sv_from_cstr("//%plot:");
     *interactive = false;
     while (code.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&code, '\n'));
+        String_View line = next_line(&code);
         if (!sv_starts_with(line, magic)) continue;
         line = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         if (!sv_eq(line, sv_from_cstr("interactive"))) {
@@ -276,7 +366,7 @@ static void append_flags(Cmd *cmd, const char *magic)
 {
     String_View rest = sb_to_sv(source), prefix = sv_from_cstr(magic);
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, prefix)) continue;
         line.data += prefix.count;
         line.count -= prefix.count;
@@ -489,7 +579,7 @@ static char *find_header(const char *file, const char *code)
     for (size_t i = 0; !path && i <= defs.count && file[0] != '/'; i++) {
         String_View rest = sv_from_cstr(i < defs.count ? defs.items[i].code : code), magic = sv_from_cstr("//%cflags:");
         while (!path && rest.count > 0) {
-            String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+            String_View line = next_line(&rest);
             if (!sv_starts_with(line, magic)) continue;
             line = sv_from_parts(line.data + magic.count, line.count - magic.count);
             while (!path && (line = sv_trim(line)).count > 0) {
@@ -581,7 +671,7 @@ static bool resolve_uses(const char *code, const Uses *before, Uses *out, String
 {
     String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%use:");
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
         String_View args = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         const char *spec = temp_sv_to_cstr(args), *name = temp_sv_to_cstr(sv_chop_by_delim(&args, ' ')), *impl = NULL;
@@ -625,7 +715,42 @@ static String_Builder answers = {0}; // bytes from the answers pipe not used yet
 static String_Builder displays = {0}; // bytes from the display pipe not used yet, kept NUL-terminated
 static char *host_uses;              // the libraries of //%use: lines that the host loaded, one per line
 static char host_path[1024];
+static char cell_end[256];           // why the last cell run in the host did not finish ("" if it did)
 typedef enum { HOST_NONE, HOST_OK, HOST_ERROR, HOST_BACK, HOST_ENDED, HOST_GONE } Answer; // GONE: all have ended
+typedef struct { bool passed; char *where, *check, *values; } Check; // made by HJ_CHECK... (include/hj.h)
+typedef struct { Check *items; size_t count, capacity; } Checks;
+static Checks checks = {0};          // those of the cell running
+
+static void clear_checks(void)
+{
+    for (size_t i = 0; i < checks.count; i++) {
+        free(checks.items[i].where);
+        free(checks.items[i].check);
+        free(checks.items[i].values);
+    }
+    checks.count = 0;
+}
+
+// A check frame's payload: "<1|0>\0<file>\0<line>\0<check>\0<values>\0".
+static void add_check(const char *p, size_t n)
+{
+    const char *field[5];
+    for (int k = 0; k < 5; k++) {
+        const char *end = memchr(p, '\0', n);
+        if (!end) return; // not a check
+        field[k] = p;
+        n -= (size_t)(end - p) + 1;
+        p = end + 1;
+    }
+    const char *file = field[1];
+    size_t d = strlen(dir);
+    if (strncmp(file, dir, d) == 0 && file[d] == '/') file += d + 1; // TinyCC names the cell "<dir>/cell"
+    String_Builder where = {0};                                        // no temp_sprintf: there may be millions
+    sb_appendf(&where, "%s%s%s", strcmp(file, "cell") == 0 ? "" : file, strcmp(file, "cell") == 0 ? "" : ":", field[2]);
+    sb_append_null(&where);
+    Check c = { strcmp(field[0], "1") == 0, where.items, copy(field[3]), copy(field[4]) };
+    da_append(&checks, c);
+}
 
 static bool start_host(void)
 {
@@ -690,6 +815,7 @@ static void send_command(const char *tag, const char *payload)
 
 // Reads what the display pipe has and sends on every whole item: first the output the cell wrote before
 // it, which is all in the pipes because the cell waits for the item's token, then the item, then the token.
+// Checks are kept for the table under the cell, and not answered.
 static void forward_displays(void)
 {
     char buf[65536];
@@ -697,17 +823,25 @@ static void forward_displays(void)
     while ((n = read(host.display, buf, sizeof buf)) > 0) sb_append_buf(&displays, buf, (size_t)n);
     sb_append_null(&displays);
     displays.count--;
+    size_t at = 0; // where the next frame starts: what comes before is done (thousands of checks may be waiting)
     for (;;) {
-        char tag[32] = "", token[80] = "", *newline = memchr(displays.items, '\n', displays.count);
-        size_t length = 0, start = newline ? (size_t)(newline - displays.items) + 1 : 0;
-        if (!newline || sscanf(displays.items, "%31s %zu %79s", tag, &length, token) != 3 || displays.count < start + length) return;
-        forward(host.out, "stdout");
-        forward(host.err, "stderr");
-        send_frame("display", displays.items + start, length);
-        (void)!write(host.ack, temp_sprintf("%s\n", token), strlen(token) + 1);
-        displays.count -= start + length;
-        memmove(displays.items, displays.items + start + length, displays.count + 1); // with the NUL
+        char header[160] = "", tag[32] = "", token[80] = "", *frame = displays.items + at;
+        char *newline = memchr(frame, '\n', displays.count - at);
+        size_t length = 0, start = newline ? (size_t)(newline - frame) + 1 : 0;
+        if (newline) snprintf(header, sizeof header, "%.*s", (int)(start < sizeof header ? start : sizeof header - 1), frame);
+        if (!newline || sscanf(header, "%31s %zu %79s", tag, &length, token) != 3 || displays.count - at < start + length) break;
+        if (strcmp(tag, "check") == 0) {
+            add_check(frame + start, length);
+        } else {
+            forward(host.out, "stdout");
+            forward(host.err, "stderr");
+            send_frame("display", frame + start, length);
+            (void)!write(host.ack, temp_sprintf("%s\n", token), strlen(token) + 1);
+        }
+        at += start + length;
     }
+    displays.count -= at;
+    memmove(displays.items, displays.items + at, displays.count + 1); // with the NUL
 }
 
 // Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
@@ -962,19 +1096,24 @@ static bool host_ready(void)
     return host.answers >= 0;
 }
 
-// "signal 11" -> "cell was terminated by SIGSEGV (Segmentation fault)", "exit 3" -> "cell called exit(3)"
-static void describe_end(const char *how, String_Builder *error)
+// "signal 11" -> "SIGSEGV (Segmentation fault)", "exit 3" -> "exit(3)"
+static const char *end_of(const char *how)
 {
     static const char *names[32] = { [SIGABRT] = "SIGABRT", [SIGBUS] = "SIGBUS", [SIGFPE] = "SIGFPE", [SIGILL] = "SIGILL",
                                      [SIGINT] = "SIGINT", [SIGKILL] = "SIGKILL", [SIGSEGV] = "SIGSEGV", [SIGTERM] = "SIGTERM" };
     int code;
     if (sscanf(how, "signal %d", &code) == 1)
-        sb_appendf(error, "cell was terminated by %s (%s)", code > 0 && code < 32 && names[code] ? names[code] : temp_sprintf("signal %d", code),
-                   strsignal(code));
-    else if (sscanf(how, "exit %d", &code) == 1)
-        sb_appendf(error, "cell called exit(%d)", code);
-    else
-        sb_append_cstr(error, "the host process ended");
+        return temp_sprintf("%s (%s)", code > 0 && code < 32 && names[code] ? names[code] : temp_sprintf("signal %d", code), strsignal(code));
+    if (sscanf(how, "exit %d", &code) == 1) return temp_sprintf("exit(%d)", code);
+    return "the host process ended";
+}
+
+// "signal 11" -> "cell was terminated by SIGSEGV (Segmentation fault)", "exit 3" -> "cell called exit(3)"
+static void describe_end(const char *how, String_Builder *error)
+{
+    const char *verb = strncmp(how, "signal", 6) == 0 ? "cell was terminated by " : strncmp(how, "exit", 4) == 0 ? "cell called " : "";
+    sb_appendf(error, "%s%s", verb, end_of(how));
+    snprintf(cell_end, sizeof cell_end, "%s", end_of(how));
 }
 
 // Runs function from library in the host, sending its output while it runs. Globals carry over from the
@@ -1017,18 +1156,23 @@ static bool load_uses(String_Builder *error)
     return a == HOST_OK;
 }
 
+// A host waiting for a command, started (with the definitions' libraries) if none is.
+static bool ensure_host(String_Builder *error)
+{
+    end_host_if_uses_changed();
+    if (host_ready()) return true;
+    forget_workspace();
+    if (!start_host()) {
+        sb_appendf(error, "could not start the host process: %s", strerror(errno));
+        return false;
+    }
+    return load_uses(error);
+}
+
 static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
 {
     static Globals next = {0};
-    end_host_if_uses_changed();
-    if (!host_ready()) {
-        forget_workspace();
-        if (!start_host()) {
-            sb_appendf(error, "could not start the host process: %s", strerror(errno));
-            return false;
-        }
-        if (!load_uses(error)) return false;
-    }
+    if (!ensure_host(error)) return false;
     String_Builder command = {0}, payload = {0};
     sb_appendf(&command, "%s\n%s\n", library, function);
 #ifdef __linux__
@@ -1037,6 +1181,7 @@ static bool host_run(const char *library, const char *function, const char *code
 #endif
     sb_append_null(&command);
     send_command("run", command.items);
+    cell_end[0] = '\0';
 
     Answer a = host_answer(true, &payload);
     int result = 0, checkpoints = 0, dropped = 0;
@@ -1050,8 +1195,10 @@ static bool host_run(const char *library, const char *function, const char *code
         next = (Globals){0};
         resets = (Globals){0};
         if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
+        if (result != 0) snprintf(cell_end, sizeof cell_end, "exit code %d", result);
     } else if (a == HOST_ERROR) {
         sb_append_cstr(error, payload.items); // the library did not load
+        snprintf(cell_end, sizeof cell_end, "its library did not load");
     } else {
         describe_end(a == HOST_GONE ? "" : payload.items, error); // GONE: no process was left to say how
         if (a == HOST_BACK) {
@@ -1066,12 +1213,40 @@ static bool host_run(const char *library, const char *function, const char *code
     return a == HOST_OK && result == 0;
 }
 
+// Runs a test cell's library in a copy of the host, on its globals as initialized; nothing it does stays.
+// On failure (an error, a crash, an interrupt, exit()), error says why. ms: load and run times.
+static bool host_test(const char *library, double ms[3], String_Builder *error)
+{
+    String_Builder payload = {0};
+    int result = 0;
+    cell_end[0] = '\0';
+    if (!ensure_host(error)) return false;
+    send_command("test", temp_sprintf("%s\nhj_cell", library));
+    Answer a = host_answer(true, &payload);
+    if (a == HOST_OK) {
+        sscanf(payload.items, "%lf %lf %d", &ms[0], &ms[2], &result);
+        if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
+        if (result != 0) snprintf(cell_end, sizeof cell_end, "exit code %d", result);
+    } else if (a == HOST_ERROR) {
+        sb_append_cstr(error, payload.items);
+        snprintf(cell_end, sizeof cell_end, "its library did not load");
+    } else {
+        describe_end(a == HOST_BACK ? payload.items : "", error);
+        while (a != HOST_BACK && host.answers >= 0) host_answer(true, &payload); // the host ended
+        if (a != HOST_BACK) forget_workspace();
+    }
+    sb_free(payload);
+    return a == HOST_OK && result == 0;
+}
+
 // "//%undo": the host's newest checkpoint takes over, so the workspace is as before the last statement cell.
 static bool undo(const char *code, String_Builder *error)
 {
     String_Builder payload = {0};
     bool ok = false;
-    if (!sv_eq(sv_trim(sv_from_cstr(code)), sv_from_cstr("//%undo"))) {
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_eq(line, sv_from_cstr("//%undo")) || sv_trim(rest).count > 0) {
         sb_append_cstr(error, "//%undo must be alone in its cell");
     } else if (!host_ready() || saved.count == 0) {
         sb_append_cstr(error, "nothing to undo");
@@ -1089,14 +1264,189 @@ static bool undo(const char *code, String_Builder *error)
     sb_free(payload);
     return ok;
 }
+
+// s as the text of a JSON string (json) or of HTML.
+static void append_escaped(String_Builder *sb, const char *s, bool json)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (json && (c == '"' || c == '\\')) sb_appendf(sb, "\\%c", c);
+        else if (json && c == '\n') sb_append_cstr(sb, "\\n");
+        else if (json && c < 0x20) sb_appendf(sb, "\\u%04x", c);
+        else if (!json && (c == '&' || c == '<' || c == '>')) sb_append_cstr(sb, c == '&' ? "&amp;" : c == '<' ? "&lt;" : "&gt;");
+        else da_append(sb, *s);
+    }
+}
+
+// The table of the cell's checks, under it: where each is, passed or failed, what it checks, and its values.
+// test: "<name> of <cell>" for a test cell, else NULL; end: why the cell did not finish, or NULL; display:
+// the table's display id, or NULL. A failed check fails the cell.
+static void show_checks(const char *test, const char *end, const char *display, bool *ok, String_Builder *error)
+{
+    size_t n = checks.count, failed = 0;
+    for (size_t i = 0; i < n; i++) failed += !checks.items[i].passed;
+    String_Builder result = {0}, summary = {0}, html = {0}, plain = {0}, json = {0};
+    const char *s = n == 1 ? "" : "s";
+    if (end) {
+        sb_appendf(&result, "failed: %s", end);
+        if (n > 0) sb_appendf(&result, " after %zu check%s", n, s);
+        if (failed > 0) sb_appendf(&result, " (%zu failed)", failed);
+    } else if (failed) {
+        sb_appendf(&result, "%zu of %zu check%s failed", failed, n, s);
+    } else if (n > 0) {
+        sb_appendf(&result, "%zu check%s passed", n, s);
+    } else {
+        sb_append_cstr(&result, "passed, with no checks");
+    }
+    sb_append_null(&result);
+    sb_appendf(&summary, "%s%s%s%s", test ? "test " : "", test ? test : "", test ? ": " : "", result.items);
+    sb_append_null(&summary);
+
+    sb_appendf(&html, "<div style=\"color: %s; margin-bottom: 0.3em\">", end || failed ? "#c00" : "#080");
+    if (test) {
+        sb_append_cstr(&html, "<b>test ");
+        append_escaped(&html, test, false);
+        sb_append_cstr(&html, "</b>: ");
+    }
+    append_escaped(&html, result.items, false);
+    sb_append_cstr(&html, "</div>\n<table>\n<tr><th>line</th><th></th><th style=\"text-align: left\">check</th>"
+                          "<th style=\"text-align: left\">values</th></tr>\n");
+    sb_appendf(&plain, "%s\n", summary.items);
+    size_t rows = 0, left_out = 0, left_out_failed = 0; // the first 100 checks, and failed ones after them up to 1000
+    for (size_t i = 0; i < n; i++) {
+        Check *c = &checks.items[i];
+        if (rows >= 1000 || (rows >= 100 && c->passed)) {
+            left_out++;
+            left_out_failed += !c->passed;
+            continue;
+        }
+        rows++;
+        sb_appendf(&html, "<tr><td style=\"white-space: nowrap\">%s</td><td style=\"color: %s; white-space: nowrap\">%s</td>"
+                          "<td style=\"text-align: left\"><code>", c->where,
+                   c->passed ? "#080" : "#c00", c->passed ? "✓ passed" : "✗ failed");
+        append_escaped(&html, c->check, false);
+        sb_append_cstr(&html, "</code></td><td style=\"text-align: left\"><code>");
+        append_escaped(&html, c->values, false);
+        sb_append_cstr(&html, "</code></td></tr>\n");
+        sb_appendf(&plain, "%6s  %s  %s%s%s\n", c->where, c->passed ? "passed" : "FAILED", c->check, *c->values ? "    " : "", c->values);
+    }
+    if (left_out > 0) {
+        const char *more = temp_sprintf("and %zu more check%s, %zu failed", left_out, left_out == 1 ? "" : "s", left_out_failed);
+        sb_appendf(&html, "<tr><td></td><td></td><td colspan=\"2\" style=\"text-align: left\">%s</td></tr>\n", more);
+        sb_appendf(&plain, "        %s\n", more);
+    }
+    sb_append_cstr(&html, "</table>");
+    sb_append_null(&html);
+    sb_append_null(&plain);
+    sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+    append_escaped(&json, html.items, true);
+    sb_append_cstr(&json, "\", \"text/plain\": \"");
+    append_escaped(&json, plain.items, true);
+    sb_append_cstr(&json, "\"}, \"metadata\": {}");
+    if (display) sb_appendf(&json, ", \"transient\": {\"display_id\": \"%s\"}", display); // a later run redraws it
+    sb_append_cstr(&json, "}");
+    send_frame("display", json.items, json.count);
+    if (!end && failed) {
+        *ok = false;
+        sb_append_cstr(error, summary.items);
+    }
+    sb_free(result);
+    sb_free(summary);
+    sb_free(html);
+    sb_free(plain);
+    sb_free(json);
+    clear_checks();
+}
 #endif
+
+// The value of a line "//%name: <name>" in code: a word of letters, digits, _ and -. NULL when there is no
+// such line, "" when its value is not a word.
+static const char *cell_name(const char *code)
+{
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%name:");
+    while (rest.count > 0) {
+        String_View line = next_line(&rest);
+        if (!sv_starts_with(line, magic)) continue;
+        String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
+        for (size_t i = 0; i < name.count; i++)
+            if (!isalnum((unsigned char)name.data[i]) && name.data[i] != '_' && name.data[i] != '-') return "";
+        return temp_sprintf(SV_Fmt, SV_Arg(name));
+    }
+    return NULL;
+}
+
+// A test cell's first line (after blank ones) is "//%test <name> of <cell>": true, with name and of set
+// ("" when missing); false for any other cell.
+static bool test_line(const char *code, const char **name, const char **of)
+{
+    String_View rest = sv_from_cstr(code), line = {0}, magic = sv_from_cstr("//%test");
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_starts_with(line, magic) || (line.count > magic.count && !isspace((unsigned char)line.data[magic.count]))) return false;
+    String_View text = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count)), before = {0};
+    for (size_t i = 0; i + 4 <= text.count; i++) // the last " of "
+        if (memcmp(text.data + i, " of ", 4) == 0) before = sv_from_parts(text.data, i);
+    *name = before.data ? temp_sprintf(SV_Fmt, SV_Arg(sv_trim(before))) : "";
+    *of = before.data ? temp_sprintf(SV_Fmt, SV_Arg(sv_trim(sv_from_parts(text.data + before.count + 4, text.count - before.count - 4)))) : "";
+    return true;
+}
+
+// The code a test cell builds: for a test of a named statement cell, that cell's code goes where the test's
+// line "//%run" stands, or first when there is none, under #line directives that name it in messages.
+static const char *test_code(const char *code, const char *of)
+{
+    NamedCell *c = find_named_cell(of);
+    if (!c) return code;
+    String_View rest = sv_from_cstr(code);
+    for (size_t number = 1; rest.count > 0; number++) {
+        const char *start = rest.data;
+        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        if (sv_eq(line, sv_from_cstr("//%run")) || sv_starts_with(line, sv_from_cstr("//%run ")))
+            return temp_sprintf("%.*s#line 1 \"%s\"\n%s\n#line %zu \"cell\"\n%.*s", (int)(start - code), code, of, c->code,
+                                number + 1, (int)rest.count, rest.data);
+    }
+    return temp_sprintf("#line 1 \"%s\"\n%s\n#line 1 \"cell\"\n%s", of, c->code, code);
+}
+
+// Test cells as last run, so that running the cell they test runs them again.
+typedef struct { char *id, *name, *of, *code, *display; } Test; // display: the display id of its table
+typedef struct { Test *items; size_t count, capacity; } Tests;
+static Tests tests = {0};
+
+static void remove_test(const char *id)
+{
+    for (size_t i = 0; i < tests.count; i++) {
+        Test *t = &tests.items[i];
+        if (strcmp(t->id, id) != 0) continue;
+        free(t->id); free(t->name); free(t->of); free(t->code); free(t->display);
+        memmove(t, t + 1, (tests.count - i - 1) * sizeof(Test));
+        tests.count--;
+        return;
+    }
+}
+
+// Stores a test cell in its place, or last, with a new display id for the table its run shows.
+static Test *set_test(const char *id, const char *name, const char *of, const char *code)
+{
+    static size_t count = 0;
+    char *display = copy(temp_sprintf("hj-test-%lx-%d-%zu", (unsigned long)time(NULL), (int)getpid(), ++count));
+    for (size_t i = 0; i < tests.count; i++) {
+        Test *t = &tests.items[i];
+        if (strcmp(t->id, id) != 0) continue;
+        free(t->name); free(t->of); free(t->code); free(t->display);
+        *t = (Test){ t->id, copy(name), copy(of), copy(code), display };
+        return t;
+    }
+    Test t = { copy(id), copy(name), copy(of), copy(code), display };
+    da_append(&tests, t);
+    return &tests.items[tests.count - 1];
+}
 
 // A line "//%cc: <compiler>" chooses the compiler for the rest of the session.
 static void choose_compiler(const char *code)
 {
     String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%cc:");
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
         String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         snprintf(session_cc, sizeof session_cc, SV_Fmt, SV_Arg(name));
@@ -1141,13 +1491,13 @@ static void keep_cell_messages(String_Builder *log)
 }
 
 // Checks whether the cell is a definition; if not, builds it with build_cc into lib (a statement cell)
-// or exe (a whole program). Compiler messages end up in log.
-static Built build(const char *id, const char *code, const char *lib, const char *exe, String_Builder *log)
+// or exe (a whole program). A test cell is a statement cell. Compiler messages end up in log.
+static Built build(const char *id, const char *code, bool test, const char *lib, const char *exe, String_Builder *log)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
-    bool file_scope = write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
+    bool file_scope = !test && write_source(src, id, code, NULL) && compile(src, NULL, CHECK, log);
     if (interrupted) return CELL_FAILED; // the compiler may have died of it: that says nothing about the cell
-    if (!file_scope) {
+    if (!file_scope && !test) {
         scope_log.count = 0;
         sb_append_buf(&scope_log, log->items, log->count);
     }
@@ -1169,6 +1519,43 @@ static Built build(const char *id, const char *code, const char *lib, const char
     return in_host ? CELL_STATEMENT : CELL_PROGRAM;
 }
 
+// Cell libraries built so far: each gets a new file name, so that loading one never finds an older library
+// still in memory.
+static size_t libraries = 0;
+
+#ifndef _WIN32
+// Runs the tests of the cell named name again, after it ran: each redraws the table under its own
+// cell. That cell's run gave the table a display id; a test that no longer builds says so in it.
+static void retest(const char *name)
+{
+    for (size_t i = 0; i < tests.count && !interrupted; i++) {
+        Test *t = &tests.items[i];
+        if (strcmp(t->of, name) != 0) continue;
+        String_Builder log = {0}, error = {0};
+        double ms[3];
+        bool ok = false;
+        const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *title = temp_sprintf("%s of %s", t->name, t->of);
+        build_cc = is_tcc(session_cc) && defs_need_cc(t->id) ? "cc" : session_cc;
+        const char *code = test_code(t->code, t->of);
+        Built built = build(t->id, code, true, lib, NULL, &log);
+        if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) {
+            build_cc = "cc";
+            built = build(t->id, code, true, lib, NULL, &log);
+        }
+        clear_checks();
+        if (built == CELL_STATEMENT) {
+            ok = host_test(lib, ms, &error);
+            delete_file(lib);
+            show_checks(title, ok ? NULL : cell_end, t->display, &ok, &error);
+        } else if (!interrupted) {
+            show_checks(title, temp_sprintf("it does not build (%s)", first_error(&log)), t->display, &ok, &error);
+        }
+        sb_free(log);
+        sb_free(error);
+    }
+}
+#endif
+
 static void run_cell(const char *id, const char *code)
 {
     interrupted = 0;
@@ -1176,9 +1563,14 @@ static void run_cell(const char *id, const char *code)
     double start = now_ms(), build_ms = 0, ms[3] = { -1, -1, -1 }; // load, fork, run; -1: did not happen
     double use_ms = -1; // resolving the cell's //%use: lines; -1: it has none
     bool ok, retried = false, fell_back = false;
-    const char *built_with = NULL, *used = "";
+    const char *built_with = NULL, *used = "", *test = NULL, *of = NULL, *name = cell_name(code);
+    bool is_test = test_line(code, &test, &of);
     Uses others = {0}, cell_uses = {0};
     choose_compiler(code);
+    if (!is_test) remove_test(id);
+#ifndef _WIN32
+    clear_checks();
+#endif
 
     // The libraries of the definitions' //%use: lines and of the cell's own, for every compiler call of the cell.
     active_uses(id, &others);
@@ -1202,20 +1594,33 @@ static void run_cell(const char *id, const char *code)
 #endif
     } else if (!uses_ok) {
         ok = false;
+    } else if (is_test && (!*test || !*of)) {
+        ok = false;
+        sb_append_cstr(&error, "a test cell names itself and the cell it tests: //%test <name> of <cell>");
+    } else if (is_test && !find_named(of) && !find_named_cell(of)) {
+        ok = false;
+        sb_appendf(&error, "no cell is named %s: a definition or statement cell takes that name with a line //%%name: %s", of, of);
+#ifdef _WIN32
+    } else if (is_test) {
+        ok = false;
+        sb_append_cstr(&error, "test cells need the host process, which Windows does not have yet");
+#endif
+    } else if (name && !*name) {
+        ok = false;
+        sb_append_cstr(&error, "a //%name: line needs a name of letters, digits, _ and -");
     } else if (!plot_lines(sv_from_cstr(code), &(bool){false}, &error)) {
         ok = false;
     } else {
-        // The function's name shows in compiler messages, so it is the same in every library; the file
-        // names differ, so that loading one never finds an older library still in memory.
-        static size_t libraries = 0;
+        // The function's name shows in compiler messages, so it is the same in every library.
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
-        Built built = build(id, code, lib, exe, &log);
+        const char *build_code = is_test ? test_code(code, of) : code;
+        Built built = build(id, build_code, is_test, lib, exe, &log);
         if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) { // TinyCC lacks parts of C, complex numbers for one
             const char *as_statement = first_error(&log), *at_file_scope = first_error(&scope_log);
             retried = true;
             build_cc = "cc";
-            built = build(id, code, lib, exe, &log);
+            built = build(id, build_code, is_test, lib, exe, &log);
             fell_back = built != CELL_FAILED;
             const char *reason = built == CELL_DEFINITION ? at_file_scope : as_statement;
             if (built == CELL_DEFINITION)
@@ -1239,9 +1644,13 @@ static void run_cell(const char *id, const char *code)
             ok = false;
             sb_append_cstr(&error, "a //%use: line belongs in a definition cell, which keeps it for the cells after it");
         }
+        if (ok && (built == CELL_PROGRAM || is_test) && name) {
+            ok = false;
+            sb_append_cstr(&error, "a //%name: line belongs in a definition or statement cell");
+        }
         if (ok && built == CELL_DEFINITION) {
             bool again = find_def(id) != NULL;
-            set_def(id, code, fell_back, cell_uses);
+            set_def(id, code, fell_back, cell_uses, name);
             cell_uses = (Uses){0};
 #ifndef _WIN32
             end_host_if_uses_changed();
@@ -1251,12 +1660,25 @@ static void run_cell(const char *id, const char *code)
 #else
             (void)again;
 #endif
+#ifndef _WIN32
+            if (name) retest(name);
+#endif
         } else if (ok) {
             remove_def(id);
+            if (built != CELL_STATEMENT || is_test) remove_named_cell(named_cell_of(id));
 #ifndef _WIN32
-            if (built == CELL_STATEMENT) {
+            if (built == CELL_STATEMENT && is_test) {
+                const char *display = set_test(id, test, of, code)->display;
+                ok = host_test(lib, ms, &error);
+                delete_file(lib);
+                show_checks(temp_sprintf("%s of %s", test, of), ok ? NULL : cell_end, display, &ok, &error);
+            } else if (built == CELL_STATEMENT) {
+                if (name) set_named_cell(id, name, code);
+                else      remove_named_cell(named_cell_of(id));
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
+                if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
+                if (name && !interrupted) retest(name);
             } else
 #endif
             ok = run_program(exe, &ms[2], &error);
