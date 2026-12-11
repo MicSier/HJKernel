@@ -87,6 +87,8 @@ Lines `//%cflags: ...` and `//%ldflags: ...` in a cell add compiler and linker f
 they stay for later cells, e.g. `//%cflags: -I.` for headers next to the notebook and `//%ldflags: -lgmp`.
 A line `//%time` in a cell prints how long it took to build (and with which compiler), load, fork and run.
 A line `//%plot: interactive` makes the figures `hj_plot.h` shows carry Vega-Lite too (see below).
+A comment may follow any of these lines: `//%cflags: -I.   // headers next to the notebook` (it starts at
+whitespace and `//`, so `-DURL="http://x"` keeps its `//`).
 
 On Linux, a line `//%use: ...` in a definition cell names a library that is built once: every later cell
 links it, and the host loads it when it starts, so cells compile only notebook code.

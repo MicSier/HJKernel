@@ -17,7 +17,8 @@
 // definition needs cc, every cell builds with cc.
 //
 // Lines "//%cflags: ..." and "//%ldflags: ..." in a definition or in the cell add compiler and
-// linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp".
+// linker flags, e.g. "//%cflags: -I." for headers next to the notebook, "//%ldflags: -lgmp". A magic
+// line may end with a comment, from whitespace and "//" on (next_line()).
 // A line "//%time" in a cell prints how long it took to build, load, fork and run. Lines "//%use: ..." in
 // a definition name libraries built once, which every later build links and the host loads (see Dependencies).
 // A line "//%plot: interactive" in a definition or the cell builds with HJ_PLOT_INTERACTIVE, so that the
@@ -270,6 +271,18 @@ static bool write_prefix(const char *path, const char *id, bool with_it)
     return write_entire_file(path, source.items, source.count);
 }
 
+// The next line of rest, trimmed. A magic line ("//%...") ends before a comment after it, which begins at
+// whitespace and "//": "//%cflags: -I.   // the headers next to the notebook".
+static String_View next_line(String_View *rest)
+{
+    String_View line = sv_trim(sv_chop_by_delim(rest, '\n'));
+    if (!sv_starts_with(line, sv_from_cstr("//%"))) return line;
+    for (size_t i = 3; i + 1 < line.count; i++)
+        if (line.data[i] == '/' && line.data[i + 1] == '/' && isspace((unsigned char)line.data[i - 1]))
+            return sv_trim(sv_from_parts(line.data, i));
+    return line;
+}
+
 // True if a line of code starts with magic, e.g. "//%time".
 static bool has_magic(const char *code, const char *magic)
 {
@@ -285,7 +298,7 @@ static bool plot_lines(String_View code, bool *interactive, String_Builder *erro
     String_View magic = sv_from_cstr("//%plot:");
     *interactive = false;
     while (code.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&code, '\n'));
+        String_View line = next_line(&code);
         if (!sv_starts_with(line, magic)) continue;
         line = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         if (!sv_eq(line, sv_from_cstr("interactive"))) {
@@ -302,7 +315,7 @@ static void append_flags(Cmd *cmd, const char *magic)
 {
     String_View rest = sb_to_sv(source), prefix = sv_from_cstr(magic);
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, prefix)) continue;
         line.data += prefix.count;
         line.count -= prefix.count;
@@ -515,7 +528,7 @@ static char *find_header(const char *file, const char *code)
     for (size_t i = 0; !path && i <= defs.count && file[0] != '/'; i++) {
         String_View rest = sv_from_cstr(i < defs.count ? defs.items[i].code : code), magic = sv_from_cstr("//%cflags:");
         while (!path && rest.count > 0) {
-            String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+            String_View line = next_line(&rest);
             if (!sv_starts_with(line, magic)) continue;
             line = sv_from_parts(line.data + magic.count, line.count - magic.count);
             while (!path && (line = sv_trim(line)).count > 0) {
@@ -607,7 +620,7 @@ static bool resolve_uses(const char *code, const Uses *before, Uses *out, String
 {
     String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%use:");
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
         String_View args = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         const char *spec = temp_sv_to_cstr(args), *name = temp_sv_to_cstr(sv_chop_by_delim(&args, ' ')), *impl = NULL;
@@ -1180,7 +1193,9 @@ static bool undo(const char *code, String_Builder *error)
 {
     String_Builder payload = {0};
     bool ok = false;
-    if (!sv_eq(sv_trim(sv_from_cstr(code)), sv_from_cstr("//%undo"))) {
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_eq(line, sv_from_cstr("//%undo")) || sv_trim(rest).count > 0) {
         sb_append_cstr(error, "//%undo must be alone in its cell");
     } else if (!host_ready() || saved.count == 0) {
         sb_append_cstr(error, "nothing to undo");
@@ -1299,7 +1314,7 @@ static const char *cell_name(const char *code)
 {
     String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%name:");
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
         String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         for (size_t i = 0; i < name.count; i++)
@@ -1314,7 +1329,7 @@ static const char *cell_name(const char *code)
 static bool test_line(const char *code, const char **name, const char **of)
 {
     String_View rest = sv_from_cstr(code), line = {0}, magic = sv_from_cstr("//%test");
-    while (line.count == 0 && rest.count > 0) line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
     if (!sv_starts_with(line, magic) || (line.count > magic.count && !isspace((unsigned char)line.data[magic.count]))) return false;
     String_View text = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count)), before = {0};
     for (size_t i = 0; i + 4 <= text.count; i++) // the last " of "
@@ -1363,7 +1378,7 @@ static void choose_compiler(const char *code)
 {
     String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%cc:");
     while (rest.count > 0) {
-        String_View line = sv_trim(sv_chop_by_delim(&rest, '\n'));
+        String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
         String_View name = sv_trim(sv_from_parts(line.data + magic.count, line.count - magic.count));
         snprintf(session_cc, sizeof session_cc, SV_Fmt, SV_Arg(name));

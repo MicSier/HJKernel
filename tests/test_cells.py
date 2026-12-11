@@ -49,6 +49,20 @@ def test_ldflags_line_adds_linker_flags(kernel):
 
 
 @pytest.mark.posix
+def test_a_comment_after_a_magic_line_is_not_part_of_it(kernel):
+    """A magic line's value ends where a comment begins, at whitespace and "//"; a "//" inside it stays."""
+    kernel.ok('//%cflags: -DANSWER=42 -DURL="http://x"   // two macros\n//%name: answer   // tested below\n'
+              "//%plot: interactive // tooltips\n#include <hj.h>\n#include <stdio.h>\nint answer = ANSWER;\n"
+              "const char *url = URL;", "flags")
+    cell = kernel.ok('//%test value of answer   // a test\nHJ_CHECK_EQ(answer, 42);\nHJ_CHECK_EQ(url, "http://x");')
+    assert [m["content"]["data"]["text/plain"].splitlines()[0] for m in cell.messages
+            if m["msg_type"] == "display_data"] == ["test value of answer: 2 checks passed"]
+    assert kernel.ok('//%cc: cc   // gcc from here on\nputs("built");').stdout == "built\n"
+    if sys.platform.startswith("linux"):
+        assert kernel.ok("//%undo   // back").stdout.startswith("undo: back to before")
+
+
+@pytest.mark.posix
 def test_missing_function_fails_before_the_cell_runs(kernel):
     # at load time with TinyCC, at link time with cc
     assert "no_such_function" in kernel.fails("no_such_function();").evalue
