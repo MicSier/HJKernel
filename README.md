@@ -265,6 +265,19 @@ expr_arena_init(&a);                                   // setup
 HJ_CHECK_EQ(expr_to_string(&a, one), "1");             // checks
 ```
 
+### Testing notebooks in CI: `tools/hj_test.py`
+
+```bash
+python tools/hj_test.py rsrg_ising.ipynb           # one or more notebooks
+```
+
+runs each notebook headless through the installed kernel, as Restart Kernel and Run All Cells would. Its
+test cells must pass, as their tables say after any redraw, and every other cell must give its stored output,
+apart from execution counts and the times `//%time` and `//%repeat:` print. It prints a line per notebook and
+the failed tests and differing cells with a diff, and exits with 1 if there are any.
+[tools/notebook-ci.yml](tools/notebook-ci.yml) is a GitHub Actions workflow that builds HJKernel and runs it;
+copy it to a notebook repository's `.github/workflows/` and list the notebooks in its last step.
+
 ### Starting states and repeated runs: `//%from:`, `//%repeat:`
 
 A line `//%from: <cell>` runs a statement cell from the state right after the named statement cell last ran
@@ -403,6 +416,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
+| [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
