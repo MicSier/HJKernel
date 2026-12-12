@@ -188,9 +188,12 @@ static NamedCell *named_cell_of(const char *id)
     return NULL;
 }
 
+static void remove_kept(const char *name);
+
 // The cell with this id takes the name: a definition or statement cell that had it loses it, and says so.
 static void take_name(const char *id, const char *name)
 {
+    remove_kept(name); // the state kept under the name was another cell's
     Def *d = find_named(name);
     NamedCell *c = find_named_cell(name);
     if (d && strcmp(d->id, id) != 0) {
@@ -925,9 +928,34 @@ static void keep_saved(size_t count)
     }
 }
 
+// The states the host keeps (see keep in hjhost.c), one per named statement cell that ran there, with the
+// globals of each: //%from: cells start from them.
+typedef struct { char *name; Globals globals; } Kept;
+typedef struct { Kept *items; size_t count, capacity; } KeptStates;
+static KeptStates kept = {0};
+
+static Kept *find_kept(const char *name)
+{
+    for (size_t i = 0; i < kept.count; i++)
+        if (strcmp(kept.items[i].name, name) == 0) return &kept.items[i];
+    return NULL;
+}
+
+static void remove_kept(const char *name)
+{
+    Kept *k = find_kept(name);
+    if (!k) return;
+    free(k->name);
+    clear_globals(&k->globals);
+    free(k->globals.items);
+    memmove(k, k + 1, (size_t)(kept.items + kept.count - (k + 1)) * sizeof(Kept));
+    kept.count--;
+}
+
 // The host died, and the values of the globals with it.
 static void forget_workspace(void)
 {
+    while (kept.count > 0) remove_kept(kept.items[0].name);
     if (workspace.count > 0) send_text("stderr", "(the host process ended: globals start again from their initializers)\n");
     clear_globals(&workspace);
     clear_globals(&resets);
@@ -1014,10 +1042,10 @@ static bool add_gnu_stack(const char *path)
 
 // The copies that carry the workspace over into the library about to be loaded: every global with the
 // same name and size that is not reset. Prints a line for each global that changed size.
-static void plan_copies(Globals *next, String_Builder *copies)
+static void plan_copies(Globals *from, Globals *next, String_Builder *copies)
 {
     for (size_t i = 0; i < next->count; i++) {
-        Global *g = &next->items[i], *old = find_global(&workspace, g->name);
+        Global *g = &next->items[i], *old = find_global(from, g->name);
         if (!old || find_global(&resets, g->name)) continue;
         if (old->size == g->size) sb_appendf(copies, "%zx %zx %zx\n", old->addr, g->addr, g->size);
         else send_text("stderr", temp_sprintf("reset: %s (size changed)\n", g->name));
@@ -1177,7 +1205,7 @@ static bool host_run(const char *library, const char *function, const char *code
     sb_appendf(&command, "%s\n%s\n", library, function);
 #ifdef __linux__
     read_globals(library, &next);
-    plan_copies(&next, &command);
+    plan_copies(&workspace, &next, &command);
 #endif
     sb_append_null(&command);
     send_command("run", command.items);
@@ -1215,16 +1243,38 @@ static bool host_run(const char *library, const char *function, const char *code
 
 // Runs a test cell's library in a copy of the host, on its globals as initialized; nothing it does stays.
 // On failure (an error, a crash, an interrupt, exit()), error says why. ms: load and run times.
-static bool host_test(const char *library, double ms[3], String_Builder *error)
+// Runs a statement cell in copies of the host (test in hjhost.c), times times, keeping nothing. from: NULL
+// for the current state, "" for the definitions alone (globals as initialized, as for a test cell), or the
+// name of a statement cell whose kept state the copies start from. With times > 1, prints the run times.
+static bool host_copies(const char *library, const char *from, int times, double ms[3], String_Builder *error)
 {
-    String_Builder payload = {0};
+    static Globals next = {0};
+    String_Builder payload = {0}, command = {0};
     int result = 0;
+    double low = 0, high = 0;
     cell_end[0] = '\0';
     if (!ensure_host(error)) return false;
-    send_command("test", temp_sprintf("%s\nhj_cell", library));
+    Kept *k = from && *from ? find_kept(from) : NULL;
+    if (from && *from && !k) {
+        sb_appendf(error, "%s has not run since the host started (or an undo or a crash went back before it): run it, then this cell", from);
+        return false;
+    }
+    sb_appendf(&command, "%s\n%s\nhj_cell\n%d\n", k ? from : "", library, times);
+#ifdef __linux__
+    if (!from || k) {
+        read_globals(library, &next);
+        plan_copies(k ? &k->globals : &workspace, &next, &command);
+    }
+#endif
+    sb_append_null(&command);
+    send_command("test", command.items);
+    sb_free(command);
     Answer a = host_answer(true, &payload);
     if (a == HOST_OK) {
-        sscanf(payload.items, "%lf %lf %d", &ms[0], &ms[2], &result);
+        sscanf(payload.items, "%lf %lf %lf %lf %d", &ms[0], &low, &ms[2], &high, &result);
+        if (times > 1)
+            send_text("stdout", temp_sprintf("repeat: %d runs from %s: min %.3f ms, median %.3f ms, max %.3f ms\n", times,
+                                             !from ? "the current state" : *from ? from : "the definitions", low, ms[2], high));
         if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
         if (result != 0) snprintf(cell_end, sizeof cell_end, "exit code %d", result);
     } else if (a == HOST_ERROR) {
@@ -1237,6 +1287,33 @@ static bool host_test(const char *library, double ms[3], String_Builder *error)
     }
     sb_free(payload);
     return a == HOST_OK && result == 0;
+}
+
+static bool host_test(const char *library, double ms[3], String_Builder *error)
+{
+    return host_copies(library, "", 1, ms, error);
+}
+
+// After a named statement cell ran, the host keeps the state under its name, for //%from: cells.
+static void host_keep(const char *name)
+{
+    String_Builder payload = {0};
+    remove_kept(name);
+    send_command("keep", name);
+    Answer a = host_answer(true, &payload);
+    if (a == HOST_OK) {
+        Kept k = { copy(name), {0} };
+        for (size_t i = 0; i < workspace.count; i++) {
+            Global g = { copy(workspace.items[i].name), workspace.items[i].addr, workspace.items[i].size };
+            da_append(&k.globals, g);
+        }
+        da_append(&kept, k);
+    } else {
+        send_text("stderr", temp_sprintf("note: the state after this cell could not be kept for //%%from: %s: %s\n", name,
+                                         a == HOST_ERROR ? payload.items : "the host ended"));
+        if (a != HOST_ERROR) forget_workspace();
+    }
+    sb_free(payload);
 }
 
 // "//%undo": the host's newest checkpoint takes over, so the workspace is as before the last statement cell.
@@ -1359,11 +1436,11 @@ static void show_checks(const char *test, const char *end, const char *display, 
 }
 #endif
 
-// The value of a line "//%name: <name>" in code: a word of letters, digits, _ and -. NULL when there is no
-// such line, "" when its value is not a word.
-static const char *cell_name(const char *code)
+// The value of a line "<magic> <word>" in code, e.g. "//%name: setup": a word of letters, digits, _ and -.
+// NULL when there is no such line, "" when its value is not a word.
+static const char *magic_word(const char *code, const char *magic_text)
 {
-    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%name:");
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr(magic_text);
     while (rest.count > 0) {
         String_View line = next_line(&rest);
         if (!sv_starts_with(line, magic)) continue;
@@ -1374,6 +1451,8 @@ static const char *cell_name(const char *code)
     }
     return NULL;
 }
+
+static const char *cell_name(const char *code) { return magic_word(code, "//%name:"); }
 
 // A test cell's first line (after blank ones) is "//%test <name> of <cell>": true, with name and of set
 // ("" when missing); false for any other cell.
@@ -1564,6 +1643,9 @@ static void run_cell(const char *id, const char *code)
     double use_ms = -1; // resolving the cell's //%use: lines; -1: it has none
     bool ok, retried = false, fell_back = false;
     const char *built_with = NULL, *used = "", *test = NULL, *of = NULL, *name = cell_name(code);
+    const char *from = magic_word(code, "//%from:"), *repeat = magic_word(code, "//%repeat:");
+    char *repeat_end = NULL;
+    long times = repeat ? strtol(repeat, &repeat_end, 10) : 1;
     bool is_test = test_line(code, &test, &of);
     Uses others = {0}, cell_uses = {0};
     choose_compiler(code);
@@ -1608,6 +1690,17 @@ static void run_cell(const char *id, const char *code)
     } else if (name && !*name) {
         ok = false;
         sb_append_cstr(&error, "a //%name: line needs a name of letters, digits, _ and -");
+    } else if (from && (!*from || (!find_named(from) && !find_named_cell(from)))) {
+        ok = false;
+        sb_appendf(&error, "//%%from: names a cell with a line //%%name: <name>, and no cell is named %s", from);
+    } else if (repeat && (!*repeat || *repeat_end || times < 1 || times > 100000)) {
+        ok = false;
+        sb_append_cstr(&error, "//%repeat: takes a count from 1 to 100000");
+#ifdef _WIN32
+    } else if (from || repeat) {
+        ok = false;
+        sb_append_cstr(&error, "//%from: and //%repeat: need the host process, which Windows does not have yet");
+#endif
     } else if (!plot_lines(sv_from_cstr(code), &(bool){false}, &error)) {
         ok = false;
     } else {
@@ -1672,12 +1765,21 @@ static void run_cell(const char *id, const char *code)
                 ok = host_test(lib, ms, &error);
                 delete_file(lib);
                 show_checks(temp_sprintf("%s of %s", test, of), ok ? NULL : cell_end, display, &ok, &error);
+            } else if (built == CELL_STATEMENT && (from || repeat)) { // in copies: nothing is kept
+                if (name) set_named_cell(id, name, code);
+                else      remove_named_cell(named_cell_of(id));
+                ok = host_copies(lib, from ? (find_named(from) ? "" : from) : NULL, (int)times, ms, &error);
+                delete_file(lib);
+                if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
+                if (name && !interrupted) retest(name);
             } else if (built == CELL_STATEMENT) {
                 if (name) set_named_cell(id, name, code);
                 else      remove_named_cell(named_cell_of(id));
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
                 if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
+                if (name && ok) host_keep(name);
+                else if (name)  remove_kept(name);
                 if (name && !interrupted) retest(name);
             } else
 #endif

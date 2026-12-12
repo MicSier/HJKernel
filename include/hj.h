@@ -203,10 +203,12 @@ static void hj__write_all(int fd, const char *data, size_t size)
 #endif
 
 // Sends the display_data content to the notebook and waits until it is shown; 0 outside the kernel.
+// With HJ_QUIET set (the repeated runs of //%repeat:), drops it.
 static int hj__send(const char *json, size_t size)
 {
 #ifndef _WIN32
     int display = -1, ack = -1;
+    if (getenv("HJ_QUIET")) return 1;
     const char *fds = getenv("HJ_DISPLAY");
     if (!fds || sscanf(fds, "%d %d", &display, &ack) != 2) return 0;
     static unsigned long count = 0; // each cell runs in a new process
@@ -415,6 +417,7 @@ static int hj__record(const char *file, int line, const char *check, const char 
 #ifndef _WIN32
     int display = -1, ack = -1;
     const char *fds = getenv("HJ_DISPLAY");
+    if (getenv("HJ_QUIET")) return passed;
     if (fds && sscanf(fds, "%d %d", &display, &ack) == 2) {
         char number[32];
         hj__buf payload = { NULL, 0, 0 }, frame = { NULL, 0, 0 };

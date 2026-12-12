@@ -265,6 +265,27 @@ expr_arena_init(&a);                                   // setup
 HJ_CHECK_EQ(expr_to_string(&a, one), "1");             // checks
 ```
 
+### Starting states and repeated runs: `//%from:`, `//%repeat:`
+
+A line `//%from: <cell>` runs a statement cell from the state right after the named statement cell last ran
+(the host keeps a copy of its state for every named statement cell), or, when the named cell is a definition,
+from the definitions alone. A line `//%repeat: <n>` runs it n times, each from that same state (without
+`//%from:`, the current one), and prints the run times. Only the first run shows output, items and checks.
+Either way the cell runs in copies of the host and keeps nothing: the session's state is as before it.
+
+```c
+//%name: stages                                        // a statement cell
+build_basis(); build_projector(); build_hamiltonian(); decimate(); solve_recursion();
+```
+
+```c
+//%from: stages
+//%repeat: 20
+heat_capacity_table();       // repeat: 20 runs from stages: min 3.1 ms, median 3.2 ms, max 4.0 ms
+```
+
+[examples/testing.ipynb](examples/testing.ipynb) shows all of it on one routine, Welford's running variance.
+
 `hj.h` has three checks. Each records its result and returns 1 if it passed; a failed one does not stop
 the cell.
 
@@ -349,7 +370,8 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb` and `plots.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
+| [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.

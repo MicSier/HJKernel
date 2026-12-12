@@ -11,7 +11,10 @@
 //                                                   error "<message>", back "<how>" or ended "<how>"
 //   undo ""                                     ->  back "exit 0" or error "<message>"
 //   use "<library>\n<library>\n..."             ->  ok "" or error "<message>"
-//   test "<library path>\n<function>"           ->  ok "<load ms> <run ms> <result>", back "<how>" or error "<message>"
+//   test "<from>\n<library path>\n<function>\n<times>\n<copies>"
+//                                               ->  ok "<load ms> <min ms> <median ms> <max ms> <result>",
+//                                                   back "<how>" or error "<message>"
+//   keep "<name>"                               ->  ok "" or error "<message>"
 //
 // The function has the type int f(void); ckernel reports a result other than 0 like a program's exit
 // code. Each line of copies, "<from> <to> <size>" in hex, copies a global from the library loaded
@@ -32,9 +35,16 @@
 // use comes first, before any cell: it loads the libraries of the notebook's //%use: lines for good, with
 // their symbols visible to every library loaded after them.
 //
-// test runs a test cell in a copy of the host that ends with it: the copy loads the library, so the
-// test sees its globals as initialized, and nothing it does reaches the host, whether it returns, crashes
-// or calls exit(). back "<how>" says how a test that did not return ended.
+// test runs a cell in a copy of the host that ends with it, times times, each in a new copy: the copy loads
+// the library and applies copies (none: the cell sees its globals as initialized, as a test cell does), and
+// nothing it does reaches the host, whether it returns, crashes or calls exit(). Only the first run shows
+// output: the others write to /dev/null, with HJ_QUIET set so that include/hj.h drops their items and
+// checks. back "<how>" says how a run that did not return ended. With <from> a name given to keep, the
+// copies are of the state keep saved under it instead (copies then refer to that state's library).
+//
+// keep saves the host's state under a name: the host forks, and the child sleeps until a test from that
+// name arrives on its own pipe, which it then runs as above. A name kept again ends the older copy. The
+// copies end when no host process is left to send them anything.
 //
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. Interrupts
 // (SIGINT) are ignored except while a cell runs.
@@ -47,6 +57,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +76,10 @@ static char *current; // load address of the library loaded last, which holds th
 static pid_t dropped; // the checkpoint commit() ended, 0 if none
 // What the copy that ran a test tells the host (shared memory).
 static struct { int returned, result; double load_ms, run_ms; char error[1024]; } *report;
+// The states keep saved: the write end of each one's pipe, and its process.
+#define KEPT 64
+static struct { char name[64]; int fd; pid_t pid; } kept[KEPT];
+static int kept_count;
 
 static double now_ms(void)
 {
@@ -84,18 +99,18 @@ static void answer(const char *tag, const char *fmt, ...)
     if (write(ANSWERS, frame, (size_t)n) != n) exit(1); // ckernel is gone
 }
 
-// Reads a command; NULL when ckernel is gone. Unbuffered, so a checkpoint that takes over never holds
-// input that was meant for its child.
-static char *read_command(char tag[32])
+// Reads a command from fd; NULL when the other end is gone. Unbuffered, so a checkpoint that takes over
+// never holds input that was meant for its child.
+static char *read_command(int fd, char tag[32])
 {
     char header[64];
     size_t n = 0, length;
-    while (n < sizeof header - 1 && read(COMMANDS, &header[n], 1) == 1 && header[n] != '\n') n++;
+    while (n < sizeof header - 1 && read(fd, &header[n], 1) == 1 && header[n] != '\n') n++;
     header[n] = '\0';
     if (sscanf(header, "%31s %zu", tag, &length) != 2) return NULL;
     char *payload = malloc(length + 1);
     for (size_t done = 0; payload && done < length;) {
-        ssize_t r = read(COMMANDS, payload + done, length - done);
+        ssize_t r = read(fd, payload + done, length - done);
         if (r <= 0) { free(payload); return NULL; }
         done += (size_t)r;
     }
@@ -225,50 +240,168 @@ static void run(char *payload)
            chain->count, (int)dropped);
 }
 
-static void test(char *payload)
+static int by_value(const void *a, const void *b)
 {
-    char *function = strchr(payload, '\n');
-    int n = threads();
-    if (!function) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// "<library>\n<function>\n<times>\n<copies>": runs the cell in copies of this process (see test above).
+static void run_copies(char *payload)
+{
+    char *function = strchr(payload, '\n'), *count = function ? strchr(function + 1, '\n') : NULL;
+    char *copies = count ? strchr(count + 1, '\n') : NULL;
+    int times = count ? atoi(count + 1) : 0, n = threads();
+    if (!copies || times < 1) {
         answer("error", "hjhost: malformed test command");
         return;
     }
     *function++ = '\0';
+    *count = '\0';
+    *copies++ = '\0';
     if (n > 1) { // the copy would have only the forking thread, and maybe a lock another one held
-        answer("error", "the host has %d threads, so a test cannot run in a copy of it", n);
+        answer("error", "the host has %d threads, so a cell cannot run in a copy of it", n);
         return;
     }
-    memset(report, 0, sizeof *report);
-    double start = now_ms();
-    pid_t child = fork();
-    if (child < 0) {
-        answer("error", "fork failed (%s)", strerror(errno));
-        return;
-    }
-    if (child == 0) {
-        void *lib = dlopen(payload, RTLD_NOW | RTLD_LOCAL);
-        int (*cell)(void) = lib ? (int (*)(void))dlsym(lib, function) : NULL;
-        if (!cell) {
-            snprintf(report->error, sizeof report->error, "%s", dlerror());
+    double *runs = malloc((size_t)times * sizeof *runs), load_ms = 0;
+    for (int k = 0; k < times; k++) {
+        memset(report, 0, sizeof *report);
+        double start = now_ms();
+        pid_t child = fork();
+        if (child < 0) {
+            answer("error", "fork failed (%s)", strerror(errno));
+            free(runs);
+            return;
+        }
+        if (child == 0) {
+            if (k > 0) { // only the first run shows anything
+                int null = open("/dev/null", O_WRONLY);
+                dup2(null, 1);
+                dup2(null, 2);
+                setenv("HJ_QUIET", "1", 1);
+            }
+            void *lib = dlopen(payload, RTLD_NOW | RTLD_LOCAL);
+            int (*cell)(void) = lib ? (int (*)(void))dlsym(lib, function) : NULL;
+            if (!cell) {
+                snprintf(report->error, sizeof report->error, "%s", dlerror());
+                _exit(0);
+            }
+            char *base = NULL;
+#ifdef __linux__
+            struct link_map *map;
+            if (dlinfo(lib, RTLD_DI_LINKMAP, &map) == 0) base = (char *)map->l_addr;
+#endif
+            size_t from, to, size;
+            int used;
+            while (current && base && sscanf(copies, "%zx %zx %zx%n", &from, &to, &size, &used) == 3) {
+                memcpy(base + to, current + from, size);
+                copies += used;
+            }
+            double loaded = now_ms();
+            signal(SIGINT, SIG_DFL);
+            report->result = cell();
+            report->run_ms = now_ms() - loaded;
+            report->load_ms = loaded - start;
+            fflush(stdout);
+            fflush(stderr);
+            report->returned = 1;
             _exit(0);
         }
-        double loaded = now_ms();
-        signal(SIGINT, SIG_DFL);
-        report->result = cell();
-        report->run_ms = now_ms() - loaded;
-        report->load_ms = loaded - start;
-        fflush(stdout);
-        fflush(stderr);
-        report->returned = 1;
-        _exit(0);
+        int status;
+        while (waitpid(child, &status, 0) < 0)
+            if (errno != EINTR) _exit(1);
+        if (report->error[0])               answer("error", "%s", report->error);
+        else if (!report->returned && WIFSIGNALED(status)) answer("back", "signal %d", WTERMSIG(status));
+        else if (!report->returned)         answer("back", "exit %d", WEXITSTATUS(status));
+        if (report->error[0] || !report->returned) {
+            free(runs);
+            return;
+        }
+        if (k == 0) load_ms = report->load_ms;
+        runs[k] = report->run_ms;
     }
-    int status;
-    while (waitpid(child, &status, 0) < 0)
-        if (errno != EINTR) _exit(1);
-    if (report->error[0])          answer("error", "%s", report->error);
-    else if (report->returned)     answer("ok", "%.3f %.3f %d", report->load_ms, report->run_ms, report->result);
-    else if (WIFSIGNALED(status))  answer("back", "signal %d", WTERMSIG(status));
-    else                           answer("back", "exit %d", WEXITSTATUS(status));
+    qsort(runs, (size_t)times, sizeof *runs, by_value);
+    answer("ok", "%.3f %.3f %.3f %.3f %d", load_ms, runs[0], runs[times / 2], runs[times - 1], report->result);
+    free(runs);
+}
+
+static int find_kept(const char *name)
+{
+    for (int i = 0; i < kept_count; i++)
+        if (strcmp(kept[i].name, name) == 0) return i;
+    return -1;
+}
+
+// "<from>\n<rest for run_copies>": in copies of the host, or of the state kept under from.
+static void test(char *payload)
+{
+    char *rest = strchr(payload, '\n');
+    if (!rest) {
+        answer("error", "hjhost: malformed test command");
+        return;
+    }
+    *rest++ = '\0';
+    if (!*payload) {
+        run_copies(rest);
+        return;
+    }
+    int i = find_kept(payload);
+    char header[64];
+    int h = snprintf(header, sizeof header, "test %zu\n", strlen(rest));
+    signal(SIGPIPE, SIG_IGN); // a kept state that has ended must not end the host too
+    bool sent = i >= 0 && write(kept[i].fd, header, (size_t)h) == h && write(kept[i].fd, rest, strlen(rest)) == (ssize_t)strlen(rest);
+    signal(SIGPIPE, SIG_DFL);
+    if (!sent) answer("error", "no state is kept under %s", payload); // else the kept state answers
+}
+
+// A kept state: runs tests from its pipe until no host process is left to send any.
+static void serve(int requests)
+{
+    char tag[32], *payload;
+    kept_count = 0; // the pipes to other kept states are the host's, not ours
+    while ((payload = read_command(requests, tag))) {
+        if (strcmp(tag, "test") == 0) run_copies(payload);
+        free(payload);
+    }
+    _exit(0);
+}
+
+static void keep(char *name)
+{
+    int fds[2], i = find_kept(name);
+    if (strlen(name) >= sizeof kept[0].name || (i < 0 && kept_count == KEPT)) {
+        answer("error", "cannot keep a state named %s", name);
+        return;
+    }
+    if (pipe(fds) != 0) {
+        answer("error", "pipe failed (%s)", strerror(errno));
+        return;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC); // programs a cell starts must not keep them open
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        answer("error", "fork failed (%s)", strerror(errno));
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(fds[1]);
+        for (int k = 0; k < kept_count; k++) close(kept[k].fd);
+        serve(fds[0]);
+    }
+    close(fds[0]);
+    if (i >= 0) {
+        kill(kept[i].pid, SIGKILL);
+        close(kept[i].fd);
+    } else {
+        i = kept_count++;
+    }
+    snprintf(kept[i].name, sizeof kept[i].name, "%s", name);
+    kept[i].fd = fds[1];
+    kept[i].pid = pid;
+    answer("ok", "");
 }
 
 static void use(char *libraries)
@@ -293,10 +426,11 @@ int main(void)
     chain->host = getpid();
 
     char tag[32], *payload;
-    while ((payload = read_command(tag))) {
+    while ((payload = read_command(COMMANDS, tag))) {
         if (strcmp(tag, "run") == 0) run(payload);
         else if (strcmp(tag, "use") == 0) use(payload);
         else if (strcmp(tag, "test") == 0) test(payload);
+        else if (strcmp(tag, "keep") == 0) keep(payload);
         else if (strcmp(tag, "undo") == 0 && chain->count == 0) answer("error", "nothing to undo");
         else if (strcmp(tag, "undo") == 0) _exit(0); // the newest checkpoint takes over and answers
         free(payload);
