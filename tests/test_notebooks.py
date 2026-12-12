@@ -74,6 +74,20 @@ def test_examples_reproduce_their_outputs(bench, compiler, name):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+@pytest.mark.linux
+def test_testing_example_reproduces_its_outputs(bench, compiler):
+    """testing.ipynb, its last cell failing on purpose; the //%repeat: cell runs once here, so that it prints no
+    run times, which differ from run to run."""
+    nb = nbformat.read(os.path.join(HERE, "..", "examples", "testing.ipynb"), as_version=4)
+    cell = next(c for c in nb.cells if c.cell_type == "code" and "//%repeat: 20" in c.source)
+    cell.source = cell.source.replace("//%repeat: 20", "//%repeat: 1")
+    for o in cell.outputs:
+        if o.output_type == "stream":
+            o.text = "".join(l for l in o.text.splitlines(True) if not l.startswith("repeat: "))
+    r, _ = bench(nb, "-n", "1", compiler=compiler)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 @pytest.fixture
 def rg_notebook():
     """RG's notebook (github.com/MicSier/RG next to this repository, or at $RG_DIR) as committed, so that
