@@ -402,14 +402,14 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     Cmd cmd = {0};
 #if defined(_MSC_VER) && !defined(__clang__)
     bool interactive;
-    cmd_append(&cmd, "cl.exe", "/nologo", src, "/I", include_dir);
+    cmd_append(&cmd, "cl.exe", "/nologo", src, "/I", include_dir, "/DHJ_CONTRACTS"); // see include/hj.h
     append_flags(&cmd, "//%cflags:");
     if (plot_lines(sb_to_sv(source), &interactive, NULL) && interactive) cmd_append(&cmd, "/DHJ_PLOT_INTERACTIVE");
     if (exe) cmd_append(&cmd, "/DHJ_IMPLEMENTATION", temp_sprintf("/Fe:%s", exe), temp_sprintf("/Fo:%s/", dir)); // no libhj on Windows
     else     cmd_append(&cmd, "/Zs");
 #else
     bool tcc = is_tcc(build_cc), interactive;
-    cmd_append(&cmd, build_cc, "-Werror=implicit-int", src, temp_sprintf("-I%s", include_dir));
+    cmd_append(&cmd, build_cc, "-Werror=implicit-int", src, temp_sprintf("-I%s", include_dir), "-DHJ_CONTRACTS"); // see include/hj.h
     append_flags(&cmd, "//%cflags:");
     if (plot_lines(sb_to_sv(source), &interactive, NULL) && interactive) cmd_append(&cmd, "-DHJ_PLOT_INTERACTIVE");
     for (size_t i = 0; i < build_uses.count; i++) append_words(&cmd, build_uses.items[i].cflags);

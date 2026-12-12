@@ -284,6 +284,37 @@ build_basis(); build_projector(); build_hamiltonian(); decimate(); solve_recursi
 heat_capacity_table();       // repeat: 20 runs from stages: min 3.1 ms, median 3.2 ms, max 4.0 ms
 ```
 
+### Contracts and sweeps: `HJ_REQUIRES`, `HJ_ENSURES`
+
+A contract states what a function needs and what it gives back. Cells are built with `HJ_CONTRACTS` defined,
+so contracts are checked there; elsewhere they compile to nothing, unless an application defines it too.
+
+```c
+int isqrt(int n)
+{
+    HJ_REQUIRES(n >= 0);                              // what the caller must give
+    int r = 0;
+    while ((r + 1) * (r + 1) <= n) r++;
+    HJ_ENSURES(r * r <= n && (r + 1) * (r + 1) > n);  // what the function gives back
+    return r;
+}
+```
+
+A violated contract shows in the cell's table as a failed check. `HJ_ENSURES` lets the cell go on;
+`HJ_REQUIRES` ends it with SIGABRT, since the function must not run on such input, and the state goes back to
+before the cell. A sweep tries inputs one after another: an input that breaks a precondition is skipped (the
+rest of its `HJ_SWEEP` statement does not run), one that breaks a postcondition counts as failed, and
+`hj_sweep_end()` shows the counts and the first 20 failed inputs, and fails the cell if any input failed:
+
+```c
+hj_sweep_begin();
+for (int n = -10; n <= 1000; n++)
+    HJ_SWEEP("n = %d", n) isqrt(n);                 // printf-style: how the table names the input
+hj_sweep_end();                                      // sweep: 1001 passed, 10 skipped, 0 failed
+```
+
+Contracts in a library built once for `//%use:` are not checked, as that build is not a cell's.
+
 [examples/testing.ipynb](examples/testing.ipynb) shows all of it on one routine, Welford's running variance.
 
 `hj.h` has three checks. Each records its result and returns 1 if it passed; a failed one does not stop
@@ -371,6 +402,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
+| [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new

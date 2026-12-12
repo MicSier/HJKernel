@@ -43,6 +43,30 @@
 // HJ_CHECK_EQ needs C11's _Generic (TinyCC has it); C++ has the other two. In an application, a failed
 // check prints its file, line and values to stderr.
 //
+// Contracts state what a function needs and what it gives back. They are checked in notebook builds (the
+// kernel defines HJ_CONTRACTS) and compile to nothing elsewhere, unless the application defines it too:
+//
+//     int isqrt(int n)
+//     {
+//         HJ_REQUIRES(n >= 0);                              // what the caller must give
+//         int r = 0;
+//         while ((r + 1) * (r + 1) <= n) r++;
+//         HJ_ENSURES(r * r <= n && (r + 1) * (r + 1) > n);  // what the function gives back
+//         return r;
+//     }
+//
+// A violated contract shows in the cell's table as a failed check naming the condition, file and line.
+// HJ_ENSURES lets the cell go on; HJ_REQUIRES ends it with SIGABRT, since the function must not run on
+// such input (in a notebook, the state goes back to before the cell). A sweep tries inputs one after the
+// other: an input whose precondition fails is skipped (the rest of its HJ_SWEEP statement does not run),
+// one whose postcondition fails counts as failed, and hj_sweep_end() shows how many passed, were skipped
+// and failed, with the failed inputs, and fails the cell if any did:
+//
+//     hj_sweep_begin();
+//     for (int n = -10; n <= 1000; n++)
+//         HJ_SWEEP("n = %d", n) isqrt(n);                 // printf-style: how the table names the input
+//     hj_sweep_end();
+//
 // Inside the kernel, the host passes two file descriptors in HJ_DISPLAY="<display> <ack>". An item goes
 // to the first as a frame "display <length> <token>\n<JSON>", the JSON being the content of Jupyter's
 // display_data message; the kernel answers "<token>\n" on the second once the notebook has it, and only
@@ -52,6 +76,7 @@
 #ifndef HJ_H
 #define HJ_H
 
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h> // items come in order with printf() output, so cells that show items usually print too
 
@@ -82,6 +107,24 @@ void hj_display_update(hj_area *area);  // the next item replaces what the area 
         char *: hj__v_string, const char *: hj__v_string, default: hj__v_pointer)(x)
 #endif
 
+#ifdef HJ_CONTRACTS
+#  define HJ_REQUIRES(cond) ((cond) ? (void)0 : hj__violated(__FILE__, __LINE__, "requires " #cond, 1))
+#  define HJ_ENSURES(cond) ((cond) ? (void)0 : hj__violated(__FILE__, __LINE__, "ensures " #cond, 0))
+#else
+#  define HJ_REQUIRES(cond) ((void)0)
+#  define HJ_ENSURES(cond) ((void)0)
+#endif
+void hj_sweep_begin(void);
+#define HJ_SWEEP(...) \
+    for (int hj__once = hj__sweep_input(__VA_ARGS__); hj__once; hj__once = 0) if (setjmp(hj__sweep_jump) == 0)
+#define hj_sweep_end() hj__sweep_end(__FILE__, __LINE__)
+
+// For the contracts' and sweeps' macros.
+extern jmp_buf hj__sweep_jump;
+void hj__violated(const char *file, int line, const char *contract, int precondition);
+int hj__sweep_input(const char *format, ...);
+void hj__sweep_end(const char *file, int line);
+
 // For the checks' macros.
 typedef struct { int kind; long long i; unsigned long long u; double d; const void *p; } hj__value;
 hj__value hj__v_int(long long v);
@@ -104,6 +147,7 @@ int hj__check_near(const char *file, int line, const char *a_text, const char *b
 #define HJ_IMPLEMENTED
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -481,6 +525,120 @@ int hj__check_near(const char *file, int line, const char *a_text, const char *b
     free(check.data);
     free(values.data);
     return passed;
+}
+
+// The sweep in progress: counts, and the first failed inputs.
+jmp_buf hj__sweep_jump;
+#define HJ__FAILED_SHOWN 20
+static struct {
+    int active, in_input, input_failed;
+    long passed, skipped, failed;
+    char input[256];
+    struct { char input[256], contract[512], where[128]; } shown[HJ__FAILED_SHOWN];
+} hj__sweep;
+
+static void hj__sweep_finish_input(void)
+{
+    if (hj__sweep.in_input && !hj__sweep.input_failed) hj__sweep.passed++;
+    hj__sweep.in_input = 0;
+}
+
+void hj_sweep_begin(void)
+{
+    memset(&hj__sweep, 0, sizeof hj__sweep);
+    hj__sweep.active = 1;
+}
+
+int hj__sweep_input(const char *format, ...)
+{
+    if (!hj__sweep.active) hj_sweep_begin();
+    hj__sweep_finish_input();
+    va_list args;
+    va_start(args, format);
+    vsnprintf(hj__sweep.input, sizeof hj__sweep.input, format, args);
+    va_end(args);
+    hj__sweep.in_input = 1;
+    hj__sweep.input_failed = 0;
+    return 1;
+}
+
+void hj__violated(const char *file, int line, const char *contract, int precondition)
+{
+    if (hj__sweep.active && hj__sweep.in_input) {
+        if (precondition) { // skip the input: back to its HJ_SWEEP
+            hj__sweep.skipped++;
+            hj__sweep.in_input = 0;
+            longjmp(hj__sweep_jump, 1);
+        }
+        if (!hj__sweep.input_failed) {
+            if (hj__sweep.failed < HJ__FAILED_SHOWN) {
+                long i = hj__sweep.failed;
+                snprintf(hj__sweep.shown[i].input, sizeof hj__sweep.shown[i].input, "%s", hj__sweep.input);
+                snprintf(hj__sweep.shown[i].contract, sizeof hj__sweep.shown[i].contract, "%s", contract);
+                const char *slash = strrchr(file, '/'); // TinyCC puts the build directory in front
+                snprintf(hj__sweep.shown[i].where, sizeof hj__sweep.shown[i].where, "%s:%d", slash ? slash + 1 : file, line);
+            }
+            hj__sweep.failed++;
+            hj__sweep.input_failed = 1;
+        }
+        return;
+    }
+    hj__record(file, line, contract, "", 0);
+    if (precondition) {
+        fflush(stdout);
+        fflush(stderr);
+        abort();
+    }
+}
+
+static void hj__html_text(hj__buf *b, const char *s)
+{
+    for (; *s; s++) {
+        if (*s == '<') hj__puts(b, "&lt;");
+        else if (*s == '>') hj__puts(b, "&gt;");
+        else if (*s == '&') hj__puts(b, "&amp;");
+        else hj__put(b, s, 1);
+    }
+}
+
+void hj__sweep_end(const char *file, int line)
+{
+    hj__sweep_finish_input();
+    hj__sweep.active = 0;
+    char counts[128], row[1024];
+    snprintf(counts, sizeof counts, "%ld passed, %ld skipped, %ld failed", hj__sweep.passed, hj__sweep.skipped,
+             hj__sweep.failed);
+    hj__buf plain = { NULL, 0, 0 }, html = { NULL, 0, 0 };
+    hj__puts(&plain, "sweep: ");
+    hj__puts(&plain, counts);
+    hj__puts(&html, "<p><b>sweep</b>: ");
+    hj__puts(&html, counts);
+    hj__puts(&html, "</p>");
+    if (hj__sweep.failed > 0) hj__puts(&html, "<table><tr><th>input</th><th>failed</th><th>where</th></tr>");
+    for (long i = 0; i < hj__sweep.failed && i < HJ__FAILED_SHOWN; i++) {
+        snprintf(row, sizeof row, "\n  %s: %s (%s)", hj__sweep.shown[i].input, hj__sweep.shown[i].contract, hj__sweep.shown[i].where);
+        hj__puts(&plain, row);
+        const char *cells[3] = { hj__sweep.shown[i].input, hj__sweep.shown[i].contract, hj__sweep.shown[i].where };
+        hj__puts(&html, "<tr>");
+        for (int c = 0; c < 3; c++) {
+            hj__puts(&html, "<td><code>");
+            hj__html_text(&html, cells[c]);
+            hj__puts(&html, "</code></td>");
+        }
+        hj__puts(&html, "</tr>");
+    }
+    if (hj__sweep.failed > HJ__FAILED_SHOWN) {
+        snprintf(row, sizeof row, "\n  ... and %ld more", hj__sweep.failed - HJ__FAILED_SHOWN);
+        hj__puts(&plain, row);
+    }
+    if (hj__sweep.failed > 0) hj__puts(&html, "</table>");
+    const char *mimes[2] = { "text/plain", "text/html" };
+    const void *items[2] = { plain.data, html.data };
+    size_t sizes[2] = { plain.size, html.size };
+    hj__show_all(2, mimes, items, sizes);
+    hj__record(file, line, "sweep", counts, hj__sweep.failed == 0);
+    free(plain.data);
+    free(html.data);
 }
 
 #endif // HJ_IMPLEMENTATION
