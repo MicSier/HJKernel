@@ -265,6 +265,17 @@ expr_arena_init(&a);                                   // setup
 HJ_CHECK_EQ(expr_to_string(&a, one), "1");             // checks
 ```
 
+### Result tables: `hj_table_*`
+
+A result table names its columns once and takes rows printf-style, cells separated by tabs. It shows as an
+HTML table, columns of numbers aligned right, and as aligned text, which an application prints:
+
+```c
+hj_table *t = hj_table_new("T\tC (RG)\tC (exact)");
+for (int i = 0; i < 10; i++) hj_table_add(t, "%.2f\t%.6f\t%.6f", T[i], rg[i], exact[i]);
+hj_table_show(t);                                    // shows the table and frees it
+```
+
 ### Starting states and repeated runs: `//%from:`, `//%repeat:`
 
 A line `//%from: <cell>` runs a statement cell from the state right after the named statement cell last ran
@@ -403,6 +414,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
+| [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new

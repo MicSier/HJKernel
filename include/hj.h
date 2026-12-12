@@ -43,6 +43,13 @@
 // HJ_CHECK_EQ needs C11's _Generic (TinyCC has it); C++ has the other two. In an application, a failed
 // check prints its file, line and values to stderr.
 //
+// A result table: columns named once, rows added printf-style, cells split at tabs. It shows as an HTML
+// table, with numbers aligned right, and as aligned text (printed, in an application):
+//
+//     hj_table *t = hj_table_new("T\tC (RG)\tC (exact)");
+//     for (int i = 0; i < 10; i++) hj_table_add(t, "%.2f\t%.6f\t%.6f", T[i], rg[i], exact[i]);
+//     hj_table_show(t); // and frees it
+//
 // Contracts state what a function needs and what it gives back. They are checked in notebook builds (the
 // kernel defines HJ_CONTRACTS) and compile to nothing elsewhere, unless the application defines it too:
 //
@@ -114,6 +121,11 @@ void hj_display_update(hj_area *area);  // the next item replaces what the area 
 #  define HJ_REQUIRES(cond) ((void)0)
 #  define HJ_ENSURES(cond) ((void)0)
 #endif
+typedef struct hj_table hj_table;
+hj_table *hj_table_new(const char *columns);              // column names, separated by tabs
+void hj_table_add(hj_table *t, const char *format, ...);  // one row: printf-style, cells separated by tabs
+void hj_table_show(hj_table *t);                          // shows the table and frees it
+
 void hj_sweep_begin(void);
 #define HJ_SWEEP(...) \
     for (int hj__once = hj__sweep_input(__VA_ARGS__); hj__once; hj__once = 0) if (setjmp(hj__sweep_jump) == 0)
@@ -639,6 +651,132 @@ void hj__sweep_end(const char *file, int line)
     hj__record(file, line, "sweep", counts, hj__sweep.failed == 0);
     free(plain.data);
     free(html.data);
+}
+
+struct hj_table { char **rows; size_t count, capacity; }; // rows[0]: the column names
+
+hj_table *hj_table_new(const char *columns)
+{
+    hj_table *t = (hj_table *)calloc(1, sizeof *t);
+    if (!t) abort();
+    hj_table_add(t, "%s", columns);
+    return t;
+}
+
+void hj_table_add(hj_table *t, const char *format, ...)
+{
+    va_list args, again;
+    va_start(args, format);
+    va_copy(again, args);
+    int n = vsnprintf(NULL, 0, format, args);
+    char *row = (char *)malloc((size_t)(n < 0 ? 0 : n) + 1);
+    if (!row) abort();
+    vsnprintf(row, (size_t)(n < 0 ? 0 : n) + 1, format, again);
+    va_end(again);
+    va_end(args);
+    if (t->count == t->capacity) {
+        t->capacity = t->capacity ? 2 * t->capacity : 16;
+        t->rows = (char **)realloc(t->rows, t->capacity * sizeof *t->rows);
+        if (!t->rows) abort();
+    }
+    t->rows[t->count++] = row;
+}
+
+// The cell of row r in column c (a pointer into the row and its length); "" past the row's last tab.
+static const char *hj__cell(const hj_table *t, size_t r, size_t c, size_t *length)
+{
+    const char *s = t->rows[r];
+    for (size_t i = 0; i < c && s; i++) {
+        s = strchr(s, '\t');
+        if (s) s++;
+    }
+    if (!s) s = "";
+    const char *end = strchr(s, '\t');
+    *length = end ? (size_t)(end - s) : strlen(s);
+    return s;
+}
+
+static size_t hj__width(const char *s, size_t length) // characters in UTF-8
+{
+    size_t w = 0;
+    for (size_t i = 0; i < length; i++) w += ((unsigned char)s[i] & 0xC0) != 0x80;
+    return w;
+}
+
+static int hj__is_number(const char *s, size_t length)
+{
+    char text[64], *end;
+    if (length == 0 || length >= sizeof text) return 0;
+    memcpy(text, s, length);
+    text[length] = '\0';
+    strtod(text, &end);
+    return *end == '\0';
+}
+
+void hj_table_show(hj_table *t)
+{
+    size_t columns = 1, length;
+    for (size_t r = 0; r < t->count; r++) {
+        size_t tabs = 1;
+        for (const char *s = t->rows[r]; *s; s++) tabs += *s == '\t';
+        if (tabs > columns) columns = tabs;
+    }
+    size_t *width = (size_t *)calloc(columns, sizeof *width);
+    int *right = (int *)calloc(columns, sizeof *right); // a column of numbers, aligned right
+    if (!width || !right) abort();
+    for (size_t c = 0; c < columns; c++) {
+        right[c] = t->count > 1;
+        for (size_t r = 0; r < t->count; r++) {
+            const char *s = hj__cell(t, r, c, &length);
+            if (hj__width(s, length) > width[c]) width[c] = hj__width(s, length);
+            if (r > 0 && length > 0 && !hj__is_number(s, length)) right[c] = 0;
+        }
+    }
+    hj__buf plain = { NULL, 0, 0 }, html = { NULL, 0, 0 };
+    hj__puts(&html, "<table>");
+    for (size_t r = 0; r < t->count; r++) {
+        hj__puts(&html, "<tr>");
+        for (size_t c = 0; c < columns; c++) {
+            const char *s = hj__cell(t, r, c, &length);
+            size_t pad = width[c] - hj__width(s, length);
+            if (c > 0) hj__puts(&plain, "  ");
+            for (size_t i = 0; right[c] && i < pad; i++) hj__puts(&plain, " ");
+            hj__put(&plain, s, length);
+            for (size_t i = 0; !right[c] && c + 1 < columns && i < pad; i++) hj__puts(&plain, " ");
+            char *text = (char *)malloc(length + 1);
+            if (!text) abort();
+            memcpy(text, s, length);
+            text[length] = '\0';
+            hj__puts(&html, r == 0 ? "<th" : "<td");
+            hj__puts(&html, right[c] ? " style=\"text-align: right\">" : " style=\"text-align: left\">");
+            hj__html_text(&html, text);
+            hj__puts(&html, r == 0 ? "</th>" : "</td>");
+            free(text);
+        }
+        hj__puts(&html, "</tr>");
+        while (plain.size > 0 && plain.data[plain.size - 1] == ' ') plain.size--; // a short row's empty cells
+        hj__puts(&plain, "\n");
+        if (r == 0) { // a rule under the column names
+            for (size_t c = 0; c < columns; c++) {
+                if (c > 0) hj__puts(&plain, "  ");
+                for (size_t i = 0; i < width[c]; i++) hj__puts(&plain, "-");
+            }
+            hj__puts(&plain, "\n");
+        }
+    }
+    hj__puts(&html, "</table>");
+    if (plain.size > 0) plain.data[--plain.size] = '\0'; // hj__show_all adds the last newline in an application
+    const char *mimes[2] = { "text/plain", "text/html" };
+    const void *items[2] = { plain.data, html.data };
+    size_t sizes[2] = { plain.size, html.size };
+    hj__show_all(2, mimes, items, sizes);
+    free(plain.data);
+    free(html.data);
+    free(width);
+    free(right);
+    for (size_t r = 0; r < t->count; r++) free(t->rows[r]);
+    free(t->rows);
+    free(t);
 }
 
 #endif // HJ_IMPLEMENTATION
