@@ -1,0 +1,48 @@
+fixed                    ADDR  8  fixture.c:19         char *
+counter                  ADDR  4  fixture.c:12         int
+color                    ADDR  4  fixture.c:24         enum Color
+message                  ADDR  8  fixture.c:18         char *
+list                     ADDR  8  fixture.c:23         struct Node *
+big                      ADDR  8  fixture.c:14         long long
+small                    ADDR  2  fixture.c:15         unsigned short
+letters                  ADDR  16  fixture.c:16         char [16]
+grid                     ADDR  48  fixture.c:17         int [3][4]
+flag                     ADDR  4  fixture.c:20         int
+total                    ADDR  8  fixture.c:21         unsigned long
+head                     ADDR  16  fixture.c:22         struct Node
+number                   ADDR  8  fixture.c:25         union Number
+flags                    ADDR  8  fixture.c:26         struct Flags
+outer                    ADDR  32  fixture.c:27         struct Outer
+callback                 ADDR  8  fixture.c:28         int (*)(double, char *)
+handlers                 ADDR  16  fixture.c:29         void *[2]
+done                     ADDR  1  fixture.c:30         bool
+ratio                    ADDR  8  fixture.c:13         double
+calls                    ADDR  4  fixture.c:34         int
+
+enum Color, 4 bytes
+  RED = 0
+  GREEN = 5
+  BLUE = 6
+
+struct Node, 16 bytes
+       0  value  int
+       8  next  struct Node *
+
+union Number, 8 bytes
+       0  i  int
+       0  d  double
+       0  bytes  char [8]
+
+struct Flags, 8 bytes
+     0.0  ready : 1  unsigned
+     0.1  level : 3  unsigned
+       4  rest  int
+
+struct Outer, 32 bytes
+       0  point  struct {...}
+       8  counts  unsigned long [2]
+      24  label  char *
+
+struct {...}, 4 bytes
+       0  x  short
+       2  y  short

@@ -1,6 +1,8 @@
 """dwarf.c through tools/hj_dwarf: tests/dwarf/fixture.c, built as a shared library by every compiler there is
 and in DWARF 4 and 5, gives the globals and types in tests/dwarf/fixture.txt, apart from addresses and the order
-the compiler placed them in. TinyCC counts when it writes DWARF (a snapshot newer than 0.9.27, with -gdwarf)."""
+the compiler placed them in. TinyCC counts when it writes DWARF (a snapshot newer than 0.9.27, with -gdwarf), against
+tests/dwarf/fixture-tcc.txt: its types keep no typedef names, const or volatile, its function pointers are void *,
+and a function's static is written at file scope."""
 import os
 import re
 import shutil
@@ -40,7 +42,7 @@ def test_the_fixture_reads_the_same_from_every_compiler(cc, flags, tmp_path):
     if cc == "tcc" and "no DWARF debug information" in r.stderr:
         pytest.skip("this TinyCC writes no DWARF (0.9.27 writes stabs)")
     assert r.returncode == 0, r.stderr
-    with open(os.path.join(HERE, "dwarf", "fixture.txt")) as f:
+    with open(os.path.join(HERE, "dwarf", "fixture-tcc.txt" if cc == "tcc" else "fixture.txt")) as f:
         assert normal(r.stdout) == normal(f.read())
 
 

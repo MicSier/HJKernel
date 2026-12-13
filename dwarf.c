@@ -484,7 +484,8 @@ static DwarfType *dwarf__type_of(DwarfReader *r, size_t die) // the type an entr
 static const char *dwarf__name(DwarfReader *r, size_t die)
 {
     DwarfDie *d = &r->dies[die];
-    return dwarf__has(d->name) ? dwarf__str(r, &r->units[d->unit], d->name) : NULL;
+    const char *name = dwarf__has(d->name) ? dwarf__str(r, &r->units[d->unit], d->name) : NULL;
+    return name && name[0] ? name : NULL; // TinyCC names an unnamed struct ""
 }
 
 // The C name of a base type, the same whichever compiler wrote it ("long unsigned int" is "unsigned long").
