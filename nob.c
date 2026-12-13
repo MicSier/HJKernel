@@ -81,6 +81,11 @@ static bool build(Cmd *cmd, const char *dir, bool sanitize)
     own_flags(cmd, sanitize);
     cmd_append(cmd, "-o", temp_sprintf("%shjhost", dir), "hjhost.c", "-ldl");
     if (!cmd_run(cmd)) return false;
+    // Prints what dwarf.c reads from a library's debug information.
+    cmd_append(cmd, "cc");
+    own_flags(cmd, sanitize);
+    cmd_append(cmd, "-o", temp_sprintf("%shj_dwarf", dir), "tools/hj_dwarf.c");
+    if (!cmd_run(cmd)) return false;
     // hj.h's implementation, which every cell links. Cells are not built with the sanitizers, so neither
     // is it: tests/test_display.py builds it into a sanitized program instead.
     cmd_append(cmd, "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC"); // the same figures on every machine
