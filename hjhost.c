@@ -48,11 +48,8 @@
 //
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. Interrupts
 // (SIGINT) are ignored except while a cell runs.
-#define _GNU_SOURCE // dlinfo
+#define _GNU_SOURCE // dladdr
 #include <dlfcn.h>
-#ifdef __linux__
-#  include <link.h>
-#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -177,6 +174,20 @@ static void drop_checkpoints(const char *why)
     chain->count = 0;
 }
 
+// Where the library holding symbol is loaded, which the copied offsets are relative to. dladdr rather than
+// dlinfo(RTLD_DI_LINKMAP), which glibc has and Android's bionic (Termux) does not; for a library built with
+// -shared, whose first segment starts at address 0, dli_fbase equals the link map's l_addr.
+static char *load_base(void *symbol)
+{
+#ifdef __linux__
+    Dl_info info;
+    if (dladdr(symbol, &info)) return (char *)info.dli_fbase;
+#else
+    (void)symbol;
+#endif
+    return NULL;
+}
+
 static void run(char *payload)
 {
     char *function = strchr(payload, '\n'), *copies = function ? strchr(function + 1, '\n') : NULL;
@@ -199,11 +210,7 @@ static void run(char *payload)
         dlclose(lib);
         return;
     }
-    char *base = NULL;
-#ifdef __linux__
-    struct link_map *map;
-    if (dlinfo(lib, RTLD_DI_LINKMAP, &map) == 0) base = (char *)map->l_addr;
-#endif
+    char *base = load_base((void *)cell);
 
     double loaded = now_ms();
     pid_t parent = getpid(), child = -1;
@@ -286,11 +293,7 @@ static void run_copies(char *payload)
                 snprintf(report->error, sizeof report->error, "%s", dlerror());
                 _exit(0);
             }
-            char *base = NULL;
-#ifdef __linux__
-            struct link_map *map;
-            if (dlinfo(lib, RTLD_DI_LINKMAP, &map) == 0) base = (char *)map->l_addr;
-#endif
+            char *base = load_base((void *)cell);
             size_t from, to, size;
             int used;
             while (current && base && sscanf(copies, "%zx %zx %zx%n", &from, &to, &size, &used) == 3) {
