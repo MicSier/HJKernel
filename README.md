@@ -397,6 +397,25 @@ directories of the `HJNKernel` project at your libzmq and cppzmq.
 Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is the directory holding
 `kernel.json`) and check with `jupyter kernelspec list`. A new notebook type appears in Launcher > Notebook.
 
+## Debug information: `dwarf.c`, `build/hj_dwarf`
+
+`dwarf.c` reads the DWARF debug information (versions 4 and 5) of a linked 64-bit ELF file: every global, with
+its address, size, declaring file and line, and C type, and the layout of every struct, union and enum. It is
+what the workspace will build on (roadmap phase 4). `build/hj_dwarf` prints it:
+
+```
+$ build/hj_dwarf rg.so          # RG's definitions, built with gcc -g -shared -fPIC into rg.so from rgdefs.c
+a                        0x263e0        88  rgdefs.c:11          ExprArena
+s                        0x26460        64  rgdefs.c:53          ExprIndex [8]
+...
+ExprArena (struct {...}), 88 bytes
+       0  chunks  Expr **
+       8  nchunks  size_t
+```
+
+Build the file with `-g` (TinyCC: `-gdwarf`, which needs a snapshot newer than the 0.9.27 release). Object files
+are not read, as their debug information needs relocating.
+
 ## Tests
 
 ```bash
@@ -427,6 +446,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
+| [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
