@@ -3,6 +3,7 @@ fails the cell, HJ_REQUIRES ends it; in a sweep a failed precondition skips the 
 counts it as failed. Outside the kernel, without HJ_CONTRACTS, contracts compile to nothing. Tests that build
 cells run once with tcc and once with cc."""
 import os
+import re
 import subprocess
 
 import pytest
@@ -56,7 +57,7 @@ def test_a_failed_precondition_ends_the_cell(kernel):
     assert "SIGABRT" in cell.evalue and "not reached" not in cell.stdout
     lines, _ = table(cell)
     assert lines[0] == "failed: SIGABRT (Aborted) after 1 check (1 failed)"
-    assert lines[1] == "definitions:6  FAILED  requires n >= 0"
+    assert re.fullmatch(r"In\[\d+\]:6  FAILED  requires n >= 0", lines[1])  # the definition cell's In [n], line 6
     assert kernel.ok('printf("%d\\n", calls);').stdout == "5\n"  # back to before the cell
 
 
@@ -84,7 +85,7 @@ def test_a_sweep_lists_the_inputs_that_break_a_postcondition(kernel):
     cell = kernel.fails(SWEEP)
     item = sweep_item(cell)
     assert item[0] == "sweep: 970 passed, 10 skipped, 31 failed"
-    assert item[1] == "  n = 1: ensures r * r <= n && (r + 1) * (r + 1) > n (definitions:9)"
+    assert re.fullmatch(r"  n = 1: ensures r \* r <= n && \(r \+ 1\) \* \(r \+ 1\) > n \(In\[\d+\]:9\)", item[1])
     assert item[2].startswith("  n = 4: ") and item[20].startswith("  n = 400: ") and item[21] == "  ... and 11 more"
     html = next(m["content"]["data"]["text/html"] for m in cell.messages
                 if m["msg_type"] == "display_data" and m["content"]["data"].get("text/plain", "").startswith("sweep:"))

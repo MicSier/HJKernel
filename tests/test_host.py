@@ -2,6 +2,7 @@
 rollback and //%undo, interrupts. Each test runs once with tcc and once with cc."""
 import os
 import stat
+import subprocess
 import sys
 import time
 
@@ -70,6 +71,66 @@ def test_global_whose_size_changes_resets(kernel):
     cell = kernel.ok('printf("%d\\n", b[0]);')
     assert cell.stderr == "reset: b (size changed)\n"
     assert cell.stdout == "0\n"
+
+
+def writes_dwarf(compiler, tmp_path):
+    """Whether the compiler writes the DWARF debug information types come from (TinyCC 0.9.27 does not)."""
+    src, lib = os.path.join(tmp_path, "probe.c"), os.path.join(tmp_path, "probe.so")
+    with open(src, "w") as f:
+        f.write("int probe;\n")
+    flag = "-gdwarf" if compiler == "tcc" else "-g"
+    subprocess.run([compiler, flag, "-shared", "-fPIC", "-o", lib, src], check=True, capture_output=True)
+    with open(lib, "rb") as f:
+        return b".debug_info" in f.read()
+
+
+@pytest.fixture
+def typed(compiler, tmp_path):
+    if not writes_dwarf(compiler, tmp_path):
+        pytest.skip(f"{compiler} writes no DWARF: globals are compared by size alone")
+
+
+@pytest.mark.linux
+def test_global_whose_type_changes_at_the_same_size_resets(kernel, typed):
+    """Another cell swaps the fields of its struct: the bytes no longer mean the same, though there are as many."""
+    kernel.ok("#include <stdio.h>\nstruct P { int a; float b; };", "type")
+    kernel.ok("struct P p = { 1, 2 };", "p")
+    kernel.ok("p.a = 7;")
+    kernel.ok("#include <stdio.h>\nstruct P { float b; int a; };", "type")
+    cell = kernel.ok('printf("%d %g\\n", p.a, p.b);')
+    assert cell.stderr == "reset: p (type changed)\n"
+    assert cell.stdout == "2 1\n"  # its initializer { 1, 2 } now sets b, then a
+
+
+@pytest.mark.linux
+def test_global_whose_type_stays_keeps_its_value(kernel):
+    """Running the cell with its type again, unchanged, changes nothing."""
+    kernel.ok("#include <stdio.h>\nstruct P { int a; float b; };", "type")
+    kernel.ok("struct P p = { 1, 2 };", "p")
+    kernel.ok("p.a = 7;")
+    kernel.ok("#include <stdio.h>\nstruct P { int a; float b; };", "type")
+    cell = kernel.ok('printf("%d %g\\n", p.a, p.b);')
+    assert (cell.stderr, cell.stdout) == ("", "7 2\n")
+
+
+TICK = "#include <stdio.h>\nint tick(void) { static int calls; return ++calls; }"
+
+
+@pytest.mark.linux
+def test_static_in_a_function_keeps_its_value(kernel, compiler, typed):
+    kernel.ok(TICK, "tick")
+    assert [kernel.ok('printf("%d\\n", tick());').stdout for _ in range(3)] == ["1\n", "2\n", "3\n"]
+    name = "calls" if compiler == "tcc" else "tick::calls"  # TinyCC does not say which function it is in
+    assert kernel.ok(TICK, "tick").stderr == f"reset: {name} (definition re-run)\n"
+    assert kernel.ok('printf("%d\\n", tick());').stdout == "1\n"
+
+
+@pytest.mark.linux
+def test_static_in_a_statement_cell_starts_again(kernel, typed):
+    """A statement cell is a new function each time it runs: its statics are its own."""
+    kernel.ok("#include <stdio.h>", "includes")
+    code = 'static int runs; printf("%d\\n", ++runs);'
+    assert [kernel.ok(code, "runs").stdout for _ in range(2)] == ["1\n", "1\n"]
 
 
 @pytest.mark.linux

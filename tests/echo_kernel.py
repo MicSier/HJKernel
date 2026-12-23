@@ -24,14 +24,21 @@ def recv():
 
 send(b"info", json.dumps({"name": "echo", "mimetype": "text/plain", "file_extension": ".txt"}).encode())
 
-cell_id = b""
+cell_id = count = b""
 while True:
     tag, payload = recv()
     if tag == b"cell":
         cell_id = payload
+    elif tag == b"count":
+        count = payload
     elif tag == b"exec":
         if payload == b"exit":
             sys.exit(1)
+        if payload == b"count?":
+            send(b"stdout", count or b"no count")
+            send(b"ok")
+            cell_id = count = b""
+            continue
         if payload.startswith(b"error"):
             send(b"error", payload)
         elif payload.startswith(b"display: "):
@@ -42,4 +49,4 @@ while True:
             if cell_id:
                 send(b"stderr", b"cell " + cell_id)
             send(b"ok")
-        cell_id = b""
+        cell_id = count = b""

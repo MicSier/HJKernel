@@ -54,8 +54,13 @@ typedef struct {
     void *arena; // everything above lives here
 } Dwarf;
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define DWARF__OPTIONAL __attribute__((unused)) // a file that includes this one may leave it out
+#else
+#  define DWARF__OPTIONAL
+#endif
 static size_t dwarf_size(const DwarfType *t);
-static void dwarf_type_name(const DwarfType *t, char *buffer, size_t size);
+static void dwarf_type_name(const DwarfType *t, char *buffer, size_t size) DWARF__OPTIONAL;
 
 // ---- implementation ----
 
@@ -760,7 +765,11 @@ static void dwarf__decl(const DwarfType *t, const char *inner, char *out, size_t
         return;
     case DW_CONST: case DW_VOLATILE: case DW_RESTRICT: {
         const char *q = t->kind == DW_CONST ? "const" : t->kind == DW_VOLATILE ? "volatile" : "restrict";
-        if (t->target && t->target->kind == DW_POINTER) { // the pointer itself is qualified: "char *const"
+        const DwarfType *e = t->target;
+        while (e && e->kind == DW_ARRAY) e = e->target;
+        if (e != t->target && e && e->kind == t->kind) { // gcc qualifies an array and its elements: say it once
+            dwarf__decl(t->target, inner, out, size, depth + 1);
+        } else if (t->target && t->target->kind == DW_POINTER) { // the pointer itself is qualified: "char *const"
             dwarf__fmt(next, sizeof next, inner[0] ? "%s %s" : "%s", q, inner);
             dwarf__decl(t->target, next, out, size, depth + 1);
         } else {

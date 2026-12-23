@@ -66,6 +66,13 @@ def test_cell_id_reaches_the_kernel(echo):
     assert echo.run("with id", "abc").stderr == "cell abc"
 
 
+def test_execution_count_reaches_the_kernel(echo):
+    """In a count frame before the cell, only when the cell counts."""
+    echo.run("one")
+    assert echo.run("count?").stdout == "2"
+    assert echo.finish(echo.execute("count?", store_history=False)).stdout == "no count"
+
+
 def test_error_reply(echo):
     cell = echo.run("error: boom")
     assert cell.status == "error"

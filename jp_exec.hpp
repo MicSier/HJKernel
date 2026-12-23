@@ -91,15 +91,16 @@ void send_execute_reply(zmq::socket_t& shell, const Message& req, const std::str
 bool handle_execute_request(zmq::socket_t& shell, zmq::socket_t& iopub, KernelProcess& kernel,
     const Message& req, size_t& execution_count, const std::string& key)
 {
-    bool silent = req.content["silent"].b;
-    if (!silent && req.content["store_history"].b)
+    bool silent = req.content["silent"].b, counted = !silent && req.content["store_history"].b;
+    if (counted)
         execution_count++;
 
     std::string code = req.content["code"].s;
     if (!silent) send_execute_input(iopub, req, code, execution_count, key);
 
     std::string cell_id = req.metadata["cellId"].s; // sent by JupyterLab / Notebook 7
-    bool alive = (cell_id.empty() || kernel.write_frame("cell", cell_id)) && kernel.write_frame("exec", code);
+    bool alive = (cell_id.empty() || kernel.write_frame("cell", cell_id))
+        && (!counted || kernel.write_frame("count", std::to_string(execution_count))) && kernel.write_frame("exec", code);
 
     std::string tag, payload, error, carry[3]; // carry: the start of a character, for stdout, stderr and error
     const char* streams[2] = { "stdout", "stderr" };
