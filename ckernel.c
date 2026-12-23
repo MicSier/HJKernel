@@ -92,6 +92,11 @@ typedef enum { CELL_FAILED, CELL_DEFINITION, CELL_STATEMENT, CELL_PROGRAM } Buil
 
 static Defs defs = {0};
 static FileOwners file_owners = {0};  // every Def.file there was: a checkpoint may hold globals from any of them
+typedef struct { char *id, *decls, *names; } CellGlobals; // a statement cell's declarations at file scope (see
+                                                         // globalize()), and their names, a line each
+static struct { CellGlobals *items; size_t count, capacity; } cell_globals = {0};
+static char *cell_decls, *cell_names; // those of the statement cell being built, kept once it has run (NULL: none)
+static bool cell_keeps;               // the cell being built is a statement cell whose state stays (no test, no //%from:)
 static String_Builder source = {0};   // the program last written by write_source()
 static char dir[1024];               // scratch directory for the generated source, binary and captured output
 static String_Builder failures = {0}; // what nob reports about failed commands ("exited with exit code 3", ...)
@@ -236,6 +241,12 @@ static void set_named_cell(const char *id, const char *name, const char *code)
     da_append(&named_cells, c);
 }
 
+// The cell in progress as a #line file: "In[3]" after Jupyter's execution count.
+static char *cell_file(void)
+{
+    return copy(cell_count[0] ? temp_sprintf("In[%s]", cell_count) : temp_sprintf("cell %d", cells_run));
+}
+
 // Stores the definition, which takes over uses. A name another cell had is this one's now.
 static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, const char *name)
 {
@@ -256,7 +267,7 @@ static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, 
     }
     d->name = name ? copy(name) : NULL;
     free(d->file);
-    d->file = copy(cell_count[0] ? temp_sprintf("In[%s]", cell_count) : temp_sprintf("cell %d", cells_run));
+    d->file = cell_file();
     FileOwner owner = { copy(d->file), copy(id) };
     da_append(&file_owners, owner);
 }
@@ -316,6 +327,63 @@ static void clean_scratch(bool also_dir)
     if (also_dir) delete_file(dir);
 }
 
+// The globals that statement cells declared, but the one with this id's: they follow the definitions.
+static void append_cell_globals(String_Builder *sb, const char *id)
+{
+    for (size_t i = 0; i < cell_globals.count; i++)
+        if (strcmp(cell_globals.items[i].id, id) != 0) sb_append_cstr(sb, cell_globals.items[i].decls);
+}
+
+// The first of names (a line each) that the compiler's log says is defined twice, or NULL. TinyCC only warns.
+static const char *clash_in(const String_Builder *log, const char *names)
+{
+    static char name[256];
+    const char *forms[] = { "redefinition of '%s'", "redefinition of \u2018%s\u2019", "declaration of '%s' follows",
+                            "declaration of \u2018%s\u2019 follows", "redeclaration of enumerator '%s'",
+                            "redeclaration of enumerator \u2018%s\u2019", "redeclaration of '%s'", "redefinition of enumerator '%s'" };
+    char *text = malloc(log->count + 1); // the log, which is not a C string
+    if (log->count) memcpy(text, log->items, log->count);
+    text[log->count] = '\0';
+    const char *found = NULL;
+    for (const char *p = names; p && *p && !found;) {
+        const char *end = strchr(p, '\n');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        snprintf(name, sizeof name, "%.*s", (int)n, p);
+        for (size_t f = 0; f < sizeof forms / sizeof *forms && !found; f++)
+            if (strstr(text, temp_sprintf(forms[f], name))) found = name;
+        p += n + (end != NULL);
+    }
+    free(text);
+    return found;
+}
+
+// The names of all statement cells' globals but the one with this id's, a line each.
+static char *cell_global_names(const char *id)
+{
+    String_Builder sb = {0};
+    for (size_t i = 0; i < cell_globals.count; i++)
+        if (strcmp(cell_globals.items[i].id, id) != 0) sb_append_cstr(&sb, cell_globals.items[i].names);
+    sb_append_null(&sb);
+    return sb.items;
+}
+
+// Keeps (decls non-NULL) or forgets the globals a statement cell declares.
+static void set_cell_globals(const char *id, const char *decls, const char *names)
+{
+    size_t i = 0;
+    while (i < cell_globals.count && strcmp(cell_globals.items[i].id, id) != 0) i++;
+    if (i < cell_globals.count) {
+        free(cell_globals.items[i].id);
+        free(cell_globals.items[i].decls);
+        free(cell_globals.items[i].names);
+        cell_globals.items[i] = cell_globals.items[--cell_globals.count];
+    }
+    if (decls) {
+        CellGlobals g = { copy(id), copy(decls), copy(names) };
+        da_append(&cell_globals, g);
+    }
+}
+
 // All definitions in notebook order. The cell either takes the place of its previous definition
 // (or goes last), or, as a statement cell, drops it and becomes the body of int function(void).
 static bool write_source(const char *path, const char *id, const char *code, const char *function)
@@ -331,8 +399,15 @@ static bool write_source(const char *path, const char *id, const char *code, con
             placed = true;
         }
     }
+    if (function) append_cell_globals(sb, id);
+    if (function && cell_decls) {
+        sb_append_cstr(sb, cell_decls);
+        sb_append_cstr(sb, "static void hj__set(void *to, const void *from, unsigned long n)\n"
+                           "{ char *t = to; const char *f = from; while (n--) *t++ = *f++; }\n");
+    }
     if (function) sb_appendf(sb, "int %s(void) {\n#line 1 \"cell\"\n%s\n;return 0;\n}\n", function, code);
     else if (!placed) sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
+    if (!function) append_cell_globals(sb, id); // a definition may not take their names
 
     return write_entire_file(path, sb->items, sb->count);
 }
@@ -347,6 +422,7 @@ static bool write_prefix(const char *path, const char *id, bool with_it)
         sb_appendf(&source, "#line 1 \"%s\"\n%s\n", defs.items[i].file, defs.items[i].code);
         if (it) break;
     }
+    if (!find_def(id)) append_cell_globals(&source, ""); // all of them: the globals there are now
     return write_entire_file(path, source.items, source.count);
 }
 
@@ -954,6 +1030,7 @@ static char *defs_files(void)
 {
     String_Builder sb = {0};
     for (size_t i = 0; i < defs.count; i++) sb_appendf(&sb, "%s\n", defs.items[i].file);
+    append_cell_globals(&sb, "");
     sb_append_null(&sb);
     return sb.items;
 }
@@ -2025,6 +2102,246 @@ static void keep_cell_messages(String_Builder *log)
 
 // Checks whether the cell is a definition; if not, builds it with build_cc into lib (a statement cell)
 // or exe (a whole program). A test cell is a statement cell. Compiler messages end up in log.
+// ---- A statement cell's declarations at its top level are globals (see globalize()) ----
+
+typedef struct { size_t start, end; int line; char kind; } Token; // kind: 'w' word, 'p' punctuation, '"' literal, '#'
+
+// The tokens of C code, enough of them to find declarations: comments and whitespace are skipped, a
+// preprocessor line is one token.
+static void tokenize(const char *c, size_t n, Token **out, size_t *count)
+{
+    size_t cap = 64, i = 0;
+    int line = 1;
+    bool line_start = true;
+    *out = malloc(cap * sizeof **out);
+    *count = 0;
+    while (i < n) {
+        char ch = c[i];
+        if (ch == '\n') { line++, i++, line_start = true; continue; }
+        if (isspace((unsigned char)ch)) { i++; continue; }
+        if (ch == '/' && i + 1 < n && c[i + 1] == '/') { while (i < n && c[i] != '\n') i++; continue; }
+        if (ch == '/' && i + 1 < n && c[i + 1] == '*') {
+            for (i += 2; i < n && !(c[i] == '*' && i + 1 < n && c[i + 1] == '/'); i++) line += c[i] == '\n';
+            i += 2;
+            continue;
+        }
+        Token t = { i, i + 1, line, 'p' };
+        if (ch == '#' && line_start) {
+            while (i < n && c[i] != '\n') { if (c[i] == '\\' && i + 1 < n && c[i + 1] == '\n') i++, line++; i++; }
+            t.end = i, t.kind = '#';
+        } else if (isalpha((unsigned char)ch) || ch == '_') {
+            while (i < n && (isalnum((unsigned char)c[i]) || c[i] == '_')) i++;
+            t.end = i, t.kind = 'w';
+        } else if (ch == '"' || ch == '\'') {
+            for (i++; i < n && c[i] != ch && c[i] != '\n'; i++) if (c[i] == '\\') i++;
+            t.end = ++i, t.kind = '"';
+        } else if (isdigit((unsigned char)ch) || (ch == '.' && i + 1 < n && isdigit((unsigned char)c[i + 1]))) {
+            while (i < n && (isalnum((unsigned char)c[i]) || c[i] == '.' || c[i] == '_')) i++;
+            t.end = i, t.kind = '"';
+        } else {
+            i++;
+        }
+        line_start = false;
+        if (*count == cap) *out = realloc(*out, (cap *= 2) * sizeof **out);
+        (*out)[(*count)++] = t;
+    }
+}
+
+static bool is_word(const char *c, const Token *t, const char *word)
+{
+    return t->kind == 'w' && t->end - t->start == strlen(word) && strncmp(c + t->start, word, t->end - t->start) == 0;
+}
+
+static bool is_punct(const char *c, const Token *t, char p) { return t->kind == 'p' && c[t->start] == p; }
+
+static bool word_in(const char *c, const Token *t, const char *const *words)
+{
+    for (; *words; words++) if (is_word(c, t, *words)) return true;
+    return false;
+}
+
+// Tokens a to b joined by spaces: "unsigned long".
+static void append_tokens(String_Builder *sb, const char *c, const Token *t, size_t a, size_t b)
+{
+    for (size_t k = a; k < b; k++) sb_appendf(sb, "%s%.*s", k > a ? " " : "", (int)(t[k].end - t[k].start), c + t[k].start);
+}
+
+// A statement cell's declarations at its top level become globals, which later cells see and which keep their
+// values: "int a = f(), b;" leaves "a = f();" in the cell (an array or a braced initializer is copied from a
+// compound literal by hj__set), so that each run assigns the initializer again, and adds "static int a = {0}; static int b = {0};" at file scope (decls,
+// with #line file). A name that another cell's global has fails to compile there: two cells cannot both declare
+// it. Declarations that cannot move stay local: static, extern or typedef ones, const objects, struct
+// definitions, function pointers and other declarators with parentheses, and unsized arrays. Returns the code
+// to build, with decls NULL when nothing moved; names gets the names moved, a line each.
+static char *globalize(const char *code, const char *file, char **decls, String_Builder *names)
+{
+    static const char *const stay[] = { "static", "extern", "typedef", "register", "auto", "_Thread_local", "thread_local",
+        "return", "if", "else", "for", "while", "do", "switch", "case", "default", "goto", "break", "continue",
+        "sizeof", "_Static_assert", "static_assert", "asm", "__asm__", NULL };
+    static const char *const type_words[] = { "void", "char", "short", "int", "long", "float", "double", "signed",
+        "unsigned", "_Bool", "bool", "_Complex", "complex", "const", "volatile", "_Atomic", NULL };
+    static const char *const qualifiers[] = { "const", "volatile", "restrict", "_Atomic", NULL };
+    size_t n = strlen(code), count;
+    Token *t;
+    tokenize(code, n, &t, &count);
+    String_Builder out = {0}, globals = {0};
+    size_t copied = 0; // code before this offset is in out
+    // Preprocessor lines and type definitions ("enum { N = 40 };") since the last declaration moved: they go to
+    // file scope with the next one, which may need them.
+    typedef struct { size_t start, end; int line; char *names; } Item;
+    Item items[64];
+    size_t pending = 0;
+    int depth = 0;
+    bool block = false; // the brace open at the top level starts a block, not an initializer: its end ends a statement
+    for (size_t first = 0, k = 0; k < count; k++) {
+        if (t[k].kind == '#') {
+            if (depth == 0 && pending < 64) items[pending++] = (Item){ t[k].start, t[k].end, t[k].line, NULL };
+            first = k + 1;
+            continue;
+        }
+        if (depth == 0 && is_punct(code, &t[k], '{'))
+            block = k == first || (k > 0 && (is_word(code, &t[k - 1], "else") || is_word(code, &t[k - 1], "do")))
+                    || (k > 0 && is_punct(code, &t[k - 1], ')') && (is_word(code, &t[first], "if") || is_word(code, &t[first], "for")
+                        || is_word(code, &t[first], "while") || is_word(code, &t[first], "switch")));
+        if (is_punct(code, &t[k], '(') || is_punct(code, &t[k], '[') || is_punct(code, &t[k], '{')) depth++;
+        if (is_punct(code, &t[k], ')') || is_punct(code, &t[k], ']') || is_punct(code, &t[k], '}')) {
+            if (--depth <= 0 && is_punct(code, &t[k], '}') && block) first = k + 1;
+            if (depth < 0) depth = 0;
+            continue;
+        }
+        if (depth > 0 || !is_punct(code, &t[k], ';')) continue;
+        size_t a = first, end = k; // the statement: tokens a .. end-1, then ';'
+        first = k + 1;
+        if (a >= end || word_in(code, &t[a], stay)) continue;
+        bool tag = is_word(code, &t[a], "struct") || is_word(code, &t[a], "union") || is_word(code, &t[a], "enum");
+        size_t open = tag && a + 1 < end && t[a + 1].kind == 'w' ? a + 2 : a + 1;
+        if (tag && open < end && is_punct(code, &t[open], '{') && is_punct(code, &t[end - 1], '}')) { // a type, and nothing else
+            if (pending == 64) continue;
+            String_Builder its = {0};
+            if (open == a + 2) sb_appendf(&its, "%.*s %.*s\n", (int)(t[a].end - t[a].start), code + t[a].start,
+                                          (int)(t[a + 1].end - t[a + 1].start), code + t[a + 1].start);
+            if (is_word(code, &t[a], "enum")) // its constants
+                for (size_t e = open + 1; e < end - 1; e++)
+                    if (t[e].kind == 'w' && (is_punct(code, &t[e - 1], '{') || is_punct(code, &t[e - 1], ',')))
+                        sb_appendf(&its, "%.*s\n", (int)(t[e].end - t[e].start), code + t[e].start);
+            sb_append_null(&its);
+            items[pending++] = (Item){ t[a].start, t[end].end, t[a].line, its.items };
+            continue;
+        }
+
+        // The type: type words, struct/union/enum and a tag, typeof(...), or one name (a typedef's, we hope).
+        size_t p = a;
+        bool keyword = false, constant = false, ok = true;
+        for (;;) {
+            if (p < end && word_in(code, &t[p], type_words)) {
+                constant |= is_word(code, &t[p], "const");
+                keyword = true, p++;
+            } else if (p + 1 < end && (is_word(code, &t[p], "struct") || is_word(code, &t[p], "union") || is_word(code, &t[p], "enum"))) {
+                ok = t[p + 1].kind == 'w' && !(p + 2 < end && is_punct(code, &t[p + 2], '{')); // a definition stays
+                keyword = true, p += 2;
+            } else if (p + 1 < end && (is_word(code, &t[p], "typeof") || is_word(code, &t[p], "__typeof__")) && is_punct(code, &t[p + 1], '(')) {
+                int d = 0;
+                do { d += is_punct(code, &t[p], '(') - is_punct(code, &t[p], ')'); p++; } while (p < end && d > 0);
+                keyword = true;
+            } else if (!keyword && p == a && t[p].kind == 'w' && p + 1 < end && (t[p + 1].kind == 'w' || is_punct(code, &t[p + 1], '*'))) {
+                p++; // a typedef name: "ExprIndex e = ...", "Node *head"
+            } else {
+                break;
+            }
+        }
+        if (!ok || p == a || p >= end) continue;
+        size_t type_end = p;
+
+        // The declarators: [*|qualifier]... name [[size]]... [= initializer], separated by commas.
+        typedef struct { size_t from, name, to, init; } Declarator; // init: first token of the initializer, or 0
+        Declarator ds[32];
+        size_t nd = 0;
+        while (ok && p < end && nd < 32) {
+            Declarator d = { p, 0, 0, 0 };
+            bool pointer = false, const_pointer = false;
+            while (p < end && (is_punct(code, &t[p], '*') || word_in(code, &t[p], qualifiers))) {
+                if (is_punct(code, &t[p], '*')) pointer = true, const_pointer = false;
+                else if (is_word(code, &t[p], "const")) const_pointer = pointer;
+                p++;
+            }
+            ok = p < end && t[p].kind == 'w' && !word_in(code, &t[p], type_words) && !(constant && !pointer) && !const_pointer;
+            d.name = p++;
+            while (ok && p < end && is_punct(code, &t[p], '[')) {
+                ok = p + 1 < end && !is_punct(code, &t[p + 1], ']'); // "int a[] = {...}" stays: its size is in the initializer
+                int dd = 0;
+                do { dd += is_punct(code, &t[p], '[') - is_punct(code, &t[p], ']'); p++; } while (p < end && dd > 0);
+            }
+            d.to = p;
+            if (ok && p < end && is_punct(code, &t[p], '=')) {
+                d.init = ++p;
+                for (int dd = 0; p < end && (dd > 0 || !is_punct(code, &t[p], ',')); p++)
+                    dd += (is_punct(code, &t[p], '(') || is_punct(code, &t[p], '[') || is_punct(code, &t[p], '{'))
+                        - (is_punct(code, &t[p], ')') || is_punct(code, &t[p], ']') || is_punct(code, &t[p], '}'));
+                ok = d.init < p;
+            }
+            ok = ok && (p == end || is_punct(code, &t[p], ','));
+            if (p < end) p++;
+            ds[nd++] = d;
+        }
+        if (!ok || nd == 0 || nd == 32) continue;
+
+        // Moved: the declarations go to file scope, the initializers stay as assignments, and what came before
+        // that they may need goes with them, leaving its lines empty.
+        for (size_t i = 0; i < pending; i++) {
+            if (items[i].start > copied) sb_append_buf(&out, code + copied, items[i].start - copied);
+            for (size_t c = items[i].start; c < items[i].end; c++) if (code[c] == '\n') da_append(&out, '\n');
+            sb_appendf(&globals, "#line %d \"%s\"\n%.*s\n", items[i].line, file, (int)(items[i].end - items[i].start), code + items[i].start);
+            if (items[i].names) sb_append_cstr(names, items[i].names);
+            free(items[i].names);
+            copied = items[i].end;
+        }
+        pending = 0;
+        if (t[a].start > copied) sb_append_buf(&out, code + copied, t[a].start - copied);
+        for (size_t i = 0; i < nd; i++) {
+            Declarator *d = &ds[i];
+            const char *name = temp_sprintf("%.*s", (int)(t[d->name].end - t[d->name].start), code + t[d->name].start);
+            sb_appendf(&globals, "#line %d \"%s\"\nstatic ", t[d->from].line, file);
+            append_tokens(&globals, code, t, a, type_end);
+            sb_append_cstr(&globals, " ");
+            append_tokens(&globals, code, t, d->from, d->to);
+            sb_append_cstr(&globals, " = {0};\n");
+            sb_appendf(names, "%s\n", name);
+            if (!d->init) continue;
+            size_t init_end = i + 1 < nd ? ds[i + 1].from - 1 : end; // the comma or the semicolon
+            // A braced initializer, or a string for a char array, through a compound literal; else assigned:
+            // "(struct S){ s }" would start the first member with s.
+            bool braced = is_punct(code, &t[d->init], '{'), array = is_punct(code, &t[d->name + 1], '[') && d->name + 1 < d->to;
+            if (braced || array) sb_appendf(&out, "hj__set(&%s, &(__typeof__(%s))%s", name, name, braced ? "" : "{ ");
+            else sb_appendf(&out, "%s = ", name);
+            sb_append_buf(&out, code + t[d->init].start, t[init_end - 1].end - t[d->init].start);
+            if (braced || array) sb_appendf(&out, "%s, sizeof %s); ", braced ? "" : " }", name);
+            else sb_append_cstr(&out, "; ");
+        }
+        for (size_t c = t[a].start; c < t[end].end; c++) // the lines the declaration took, so that later lines keep their numbers
+            if (code[c] == '\n') {
+                bool in_init = false;
+                for (size_t i = 0; i < nd && !in_init; i++) {
+                    size_t init_end = i + 1 < nd ? ds[i + 1].from - 1 : end;
+                    in_init = ds[i].init && c >= t[ds[i].init].start && c < t[init_end - 1].end;
+                }
+                if (!in_init) da_append(&out, '\n');
+            }
+        copied = t[end].end;
+    }
+    free(t);
+    for (size_t i = 0; i < pending; i++) free(items[i].names);
+    if (globals.count == 0) {
+        sb_free(out);
+        *decls = NULL;
+        return copy(code);
+    }
+    if (n > copied) sb_append_buf(&out, code + copied, n - copied);
+    sb_append_null(&out);
+    sb_append_null(&globals);
+    *decls = globals.items;
+    return out.items;
+}
+
 static Built build(const char *id, const char *code, bool test, const char *lib, const char *exe, String_Builder *log)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
@@ -2047,9 +2364,61 @@ static Built build(const char *id, const char *code, bool test, const char *lib,
 #else
     bool in_host = !file_scope;
 #endif
+    free(cell_decls);
+    free(cell_names);
+    cell_decls = cell_names = NULL;
+    if (file_scope) { // a definition with a name a statement cell's global has
+        char *taken = cell_global_names(id);
+        const char *clash = clash_in(log, taken);
+        if (clash) {
+            String_Builder why = {0};
+            sb_appendf(&why, "%s is a global of a statement cell already: a statement cell's declarations at its top level "
+                             "are globals, and a name can be only one cell's\n", clash);
+            sb_append_buf(&why, log->items, log->count);
+            log->count = 0;
+            sb_append_buf(log, why.items, why.count);
+            sb_free(why);
+        }
+        free(taken);
+        if (clash) return CELL_FAILED;
+    }
+    char *note = NULL; // why its declarations stay local, said if the cell builds with them local
+    if (!file_scope && in_host && !test && cell_keeps) { // its declarations at the top level become globals
+        String_Builder names = {0};
+        char *file = cell_file(), *decls, *moved = globalize(code, file, &decls, &names);
+        bool built = false;
+        const char *clash = NULL;
+        if (decls) {
+            cell_decls = decls;
+            built = write_source(src, id, moved, "hj_cell") && compile(src, lib, LIBRARY, log);
+            sb_append_null(&names);
+            clash = clash_in(log, names.items);
+            if (clash) {
+                String_Builder why = {0};
+                sb_appendf(&why, "%s is a global of another cell already: a statement cell's declarations at its top level are "
+                                 "globals, and a name can be only one cell's\n", clash);
+                sb_append_buf(&why, log->items, log->count);
+                log->count = 0;
+                sb_append_buf(log, why.items, why.count);
+                sb_free(why);
+            } else if (!built) {
+                note = copy(temp_sprintf("note: this cell's declarations stay local to it: as globals, \"%s\"\n", first_error(log)));
+                free(cell_decls);
+                cell_decls = NULL;
+            }
+        }
+        if (cell_decls) cell_names = copy(names.items);
+        free(file);
+        free(moved);
+        sb_free(names);
+        if (clash) return CELL_FAILED;
+        if (built) return CELL_STATEMENT;
+    }
     if (!file_scope) write_source(src, id, code, in_host ? "hj_cell" : "main");
-    if (!compile(src, in_host ? lib : exe, in_host ? LIBRARY : PROGRAM, log)) return CELL_FAILED;
-    return in_host ? CELL_STATEMENT : CELL_PROGRAM;
+    bool built = compile(src, in_host ? lib : exe, in_host ? LIBRARY : PROGRAM, log);
+    if (built && note) send_text("stderr", note);
+    free(note);
+    return !built ? CELL_FAILED : in_host ? CELL_STATEMENT : CELL_PROGRAM;
 }
 
 // Cell libraries built so far: each gets a new file name, so that loading one never finds an older library
@@ -2168,6 +2537,7 @@ static void run_cell(const char *id, const char *code)
         // The function's name shows in compiler messages, so it is the same in every library.
         const char *lib = temp_sprintf("%s/cell%zu.so", dir, ++libraries), *exe = temp_sprintf("%s/cell" EXE, dir);
         build_cc = is_tcc(session_cc) && defs_need_cc(id) ? "cc" : session_cc;
+        cell_keeps = !is_test && !from && !repeat;
         const char *build_code = is_test ? test_code(code, of) : code;
         Built built = build(id, build_code, is_test, lib, exe, &log);
         if (built == CELL_FAILED && is_tcc(build_cc) && !interrupted) { // TinyCC lacks parts of C, complex numbers for one
@@ -2202,6 +2572,7 @@ static void run_cell(const char *id, const char *code)
             ok = false;
             sb_append_cstr(&error, "a //%name: line belongs in a definition or statement cell");
         }
+        if (ok && !(built == CELL_STATEMENT && cell_keeps)) set_cell_globals(id, NULL, NULL); // it declares none now
         if (ok && built == CELL_DEFINITION) {
             bool again = find_def(id) != NULL;
             set_def(id, code, fell_back, cell_uses, name);
@@ -2238,6 +2609,7 @@ static void run_cell(const char *id, const char *code)
                 else      remove_named_cell(named_cell_of(id));
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
+                if (ok) set_cell_globals(id, cell_decls, cell_names); // after a crash the workspace is as before the cell
                 if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
                 if (name && ok) host_keep(name);
                 else if (name)  remove_kept(name);
