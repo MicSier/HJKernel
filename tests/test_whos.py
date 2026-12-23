@@ -32,9 +32,21 @@ def whos(cell):
     return [[row[a:b].strip() for a, b in zip(starts, starts[1:] + [None])] for row in rows]
 
 
-def test_no_globals_before_a_statement_cell(kernel):
-    kernel.ok("int counter;", "counter")
-    assert kernel.ok("//%whos").stdout == "no globals yet: they appear once a statement cell has run\n"
+def test_without_definitions_no_globals(kernel):
+    assert kernel.ok("//%whos").stdout == "no globals\n"
+
+
+def test_globals_no_statement_cell_has_loaded_show_their_initial_value(kernel, typed):
+    """Before any statement cell, a definition newer than the last one, and one run again since."""
+    kernel.ok("int counter = 1;", "counter")
+    assert [r[-1] for r in whos(kernel.ok("//%whos"))] == ["1  (initial value)"]
+    kernel.ok("counter = 2;")
+    kernel.ok("int table[4] = { 1, 2, 3, 4 };", "table")
+    assert [r[-1] for r in whos(kernel.ok("//%whos"))] == ["2", "{1, 2, 3, 4}  (initial value)"]
+    kernel.ok("int counter = 5;", "counter")  # reset: counter (definition re-run)
+    assert [r[-1] for r in whos(kernel.ok("//%whos"))] == ["5  (initial value)", "{1, 2, 3, 4}  (initial value)"]
+    kernel.ok("table[0] = 9;")
+    assert [r[-1] for r in whos(kernel.ok("//%whos"))] == ["5", "{9, 2, 3, 4}"]
 
 
 def test_table_has_type_size_cell_and_value(kernel, compiler, typed):

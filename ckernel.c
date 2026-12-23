@@ -79,7 +79,12 @@ typedef struct {
     int line;          // where it is defined in file
     struct DwarfType *dtype; // its type, in the Globals' dwarf (NULL in a copy)
 } Global;
-typedef struct { Global *items; size_t count, capacity; struct Dwarf *dwarf; } Globals; // dwarf: owned
+typedef struct {
+    Global *items;
+    size_t count, capacity;
+    struct Dwarf *dwarf; // owned: the globals' types
+    char *defs;          // the #line files of the definitions its library was built from (see defs_files())
+} Globals;
 typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
 typedef struct { Saved *items; size_t count, capacity; } History;
 typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
@@ -940,6 +945,17 @@ static void clear_globals(Globals *globals)
 #endif
     free(globals->dwarf);
     globals->dwarf = NULL;
+    free(globals->defs);
+    globals->defs = NULL;
+}
+
+// The definitions as they are now, one #line file a line: a library built from other ones lacks some globals.
+static char *defs_files(void)
+{
+    String_Builder sb = {0};
+    for (size_t i = 0; i < defs.count; i++) sb_appendf(&sb, "%s\n", defs.items[i].file);
+    sb_append_null(&sb);
+    return sb.items;
 }
 
 static Global copy_global(const Global *g)
@@ -1357,6 +1373,7 @@ static bool host_run(const char *library, const char *function, const char *code
         da_append(&saved, before);
         keep_saved((size_t)checkpoints);
         workspace = next;
+        workspace.defs = defs_files();
         next = (Globals){0};
         resets = (Globals){0};
         if (result != 0) sb_appendf(error, "cell exited with exit code %d", result);
@@ -1696,6 +1713,30 @@ static void preview(const DwarfType *t, const unsigned char *b, size_t n, String
     }
 }
 
+// The bytes at address in a library file as it would be loaded: its globals' initial values. Pointers in them
+// are not relocated yet. False when the address is in no section.
+static bool file_bytes(const char *path, size_t address, size_t size, String_Builder *out)
+{
+    String_Builder file = {0};
+    Elf64_Ehdr eh;
+    Elf64_Shdr sh;
+    bool found = false;
+    out->count = 0;
+    if (read_entire_file(path, &file) && copy_out(&file, 0, &eh, sizeof eh))
+        for (size_t i = 0; !found && i < eh.e_shnum && copy_out(&file, eh.e_shoff + i * sizeof sh, &sh, sizeof sh); i++) {
+            if (!(sh.sh_flags & SHF_ALLOC) || address < sh.sh_addr || address + size > sh.sh_addr + sh.sh_size) continue;
+            found = true;
+            for (size_t k = 0; k < size; k++) {
+                size_t at = sh.sh_offset + (address - sh.sh_addr) + k;
+                da_append(out, sh.sh_type == SHT_NOBITS || at >= file.count ? '\0' : file.items[at]);
+            }
+        }
+    sb_free(file);
+    return found;
+}
+
+static bool defs_need_cc(const char *id);
+
 // Where a global's definition stands in the notebook, for the order of //%whos: its cell's place, then its line.
 static size_t def_place(const Global *g)
 {
@@ -1713,8 +1754,10 @@ static int by_place(const void *a, const void *b)
     return strcmp(x->name, y->name);
 }
 
-// "//%whos": a table of the globals in the workspace, in notebook order, with type, size, defining cell and a
-// preview of the value, which the host reads for us.
+// "//%whos": a table of the globals of the definitions, in notebook order, with type, size, defining cell and a
+// preview of the value. The host reads the values the workspace holds; a global that no statement cell has
+// loaded yet (its definition is newer, or was run again) shows the initial value in a library of the
+// definitions built for the table, which only needs building when the workspace's library is older.
 static bool whos(const char *code, String_Builder *error)
 {
     String_View rest = sv_from_cstr(code), line = {0};
@@ -1723,37 +1766,58 @@ static bool whos(const char *code, String_Builder *error)
         sb_append_cstr(error, "//%whos must be alone in its cell");
         return false;
     }
-    if (!host_ready() || workspace.count == 0) {
-        send_text("stdout", "no globals yet: they appear once a statement cell has run\n");
+    bool live = host_ready() && workspace.count > 0, ok = true;
+    char *now = defs_files();
+    Globals fresh = {0}, *list = &workspace;
+    const char *src = temp_sprintf("%s/whos.c", dir), *lib = temp_sprintf("%s/whos.so", dir); // Linux only
+    String_Builder log = {0};
+    if (!live || !workspace.defs || strcmp(workspace.defs, now) != 0) { // the workspace lacks some definitions
+        build_cc = is_tcc(session_cc) && defs_need_cc("") ? "cc" : session_cc;
+        if (defs.count > 0 && write_prefix(src, "", true) && compile(src, lib, LIBRARY, &log)) read_globals(lib, &fresh);
+        else if (defs.count > 0) send_text("stderr", "note: the definitions did not build, so the table has only the globals already loaded\n");
+        if (fresh.count > 0 || !live) list = &fresh;
+    }
+    free(now);
+    sb_free(log);
+    if (list->count == 0) {
+        send_text("stdout", "no globals\n");
+        clear_globals(&fresh);
+        free(fresh.items);
         return true;
     }
-    Global **order = malloc(workspace.count * sizeof *order);
-    String_Builder request = {0}, answer = {0}, html = {0}, plain = {0}, json = {0}, value = {0};
-    for (size_t i = 0; i < workspace.count; i++) {
-        order[i] = &workspace.items[i];
-        sb_appendf(&request, "r %zx %zu\n", order[i]->addr, order[i]->size < 4096 ? order[i]->size : 4096);
-    }
-    qsort(order, workspace.count, sizeof *order, by_place);
-    sb_append_null(&request);
-    send_command("read", request.items);
-    Answer a = host_answer(true, &answer);
-    bool ok = a == HOST_OK;
-    if (!ok) sb_append_cstr(error, a == HOST_ERROR ? answer.items : "the host process ended");
-    if (!ok && a != HOST_ERROR) forget_workspace();
 
-    // The answer has a line per global, in workspace order: find each one's.
-    char **lines = calloc(workspace.count, sizeof *lines);
-    char *p = answer.items;
-    for (size_t i = 0; ok && i < workspace.count && p && *p; i++) {
-        lines[i] = p;
-        p = strchr(p, '\n');
-        if (p) *p++ = '\0';
+    // Each row's value: from the host when the workspace holds it, as the next library would take it over.
+    Global **order = malloc(list->count * sizeof *order), **held = calloc(list->count, sizeof *held);
+    String_Builder request = {0}, answer = {0}, html = {0}, plain = {0}, json = {0}, value = {0}, bytes = {0};
+    for (size_t i = 0; i < list->count; i++) {
+        Global *g = order[i] = &list->items[i], *old = live ? find_global(&workspace, g->name) : NULL;
+        if (old && list != &workspace && (find_global(&resets, g->name) || old->size != g->size || g->twice
+                                          || (old->type && g->type && strcmp(old->type, g->type) != 0))) old = NULL;
+        if ((held[i] = old)) sb_appendf(&request, "r %zx %zu\n", old->addr, old->size < 4096 ? old->size : 4096);
     }
+    char **lines = calloc(list->count, sizeof *lines);
+    if (request.count > 0) {
+        sb_append_null(&request);
+        send_command("read", request.items);
+        Answer a = host_answer(true, &answer);
+        ok = a == HOST_OK;
+        if (!ok) sb_append_cstr(error, a == HOST_ERROR ? answer.items : "the host process ended");
+        if (!ok && a != HOST_ERROR) forget_workspace();
+        char *p = answer.items; // a line per request, in the order asked
+        for (size_t i = 0; ok && i < list->count && p && *p; i++) {
+            if (!held[i]) continue;
+            lines[i] = p;
+            p = strchr(p, '\n');
+            if (p) *p++ = '\0';
+        }
+    }
+    qsort(order, list->count, sizeof *order, by_place);
+
     sb_append_cstr(&html, "<table>\n<tr><th style=\"text-align: left\">name</th><th style=\"text-align: left\">type</th>"
                           "<th>size</th><th style=\"text-align: left\">cell</th><th style=\"text-align: left\">value</th></tr>\n");
     size_t width[4] = { 4, 4, 4, 4 };
     char type[256];
-    for (size_t k = 0; ok && k < workspace.count; k++) {
+    for (size_t k = 0; ok && k < list->count; k++) {
         Global *g = order[k];
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
         else type[0] = '\0';
@@ -1762,18 +1826,26 @@ static bool whos(const char *code, String_Builder *error)
     }
     sb_appendf(&plain, "%-*s  %-*s  %*s  %-*s  value\n", (int)width[0], "name", (int)width[1], "type", (int)width[2], "size",
                (int)width[3], "cell");
-    for (size_t k = 0; ok && k < workspace.count; k++) {
+    for (size_t k = 0; ok && k < list->count; k++) {
         Global *g = order[k];
-        const char *hex = lines[g - workspace.items];
+        size_t i = (size_t)(g - list->items), n = g->size < 4096 ? g->size : 4096;
+        const char *hex = lines[i];
         value.count = 0;
-        if (!hex || *hex == '-') {
+        bytes.count = 0;
+        if (held[i] && hex && *hex != '-') {
+            for (size_t b = 0; b + 1 < strlen(hex); b += 2) {
+                unsigned char byte;
+                sscanf(hex + b, "%2hhx", &byte);
+                da_append(&bytes, (char)byte);
+            }
+        }
+        if (held[i] && (!hex || *hex == '-')) {
             sb_append_cstr(&value, "(cannot be read)");
+        } else if (held[i] || file_bytes(lib, g->addr, n, &bytes)) {
+            preview(g->dtype, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+            if (!held[i]) sb_append_cstr(&value, "  (initial value)");
         } else {
-            size_t n = strlen(hex) / 2;
-            unsigned char *bytes = malloc(n ? n : 1);
-            for (size_t i = 0; i < n; i++) sscanf(hex + 2 * i, "%2hhx", &bytes[i]);
-            preview(g->dtype, bytes, n, &value, 0);
-            free(bytes);
+            sb_append_cstr(&value, "(not loaded yet)");
         }
         sb_append_null(&value);
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
@@ -1803,13 +1875,17 @@ static bool whos(const char *code, String_Builder *error)
         send_frame("display", json.items, json.count);
     }
     free(order);
+    free(held);
     free(lines);
+    clear_globals(&fresh);
+    free(fresh.items);
     sb_free(request);
     sb_free(answer);
     sb_free(html);
     sb_free(plain);
     sb_free(json);
     sb_free(value);
+    sb_free(bytes);
     return ok;
 }
 #endif

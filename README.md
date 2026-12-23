@@ -85,9 +85,11 @@ globals are compared by the names and sizes in the symbol table alone. Newer Tin
 statics at file scope without saying whose, so two of the same name are not carried.
 [examples/state.ipynb](examples/state.ipynb) walks through all of this: what is carried, what starts again, and why.
 
-A cell holding only `//%whos` lists the globals in notebook order, with each one's type, size, defining cell and a
-preview of its value, which the host reads for the kernel (through `process_vm_readv`, so a bad pointer cannot crash
-it). Previews show numbers, the first elements of an array, one level of a struct and `char` arrays as strings:
+A cell holding only `//%whos` lists the globals of the definitions in notebook order, with each one's type, size,
+defining cell and a preview of its value, which the host reads for the kernel (through `process_vm_readv`, so a bad
+pointer cannot crash it). A global that no statement cell has loaded yet (its definition is newer than the last
+statement cell, or was run again since) shows its initial value, marked `(initial value)`. Variables declared in a
+statement cell are that cell's locals and are not listed. Previews show numbers, the first elements of an array, one level of a struct and `char` arrays as strings:
 
 ```
 name           type           size  cell   value
