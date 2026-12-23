@@ -134,6 +134,13 @@ def test_static_in_a_statement_cell_starts_again(kernel, typed):
 
 
 @pytest.mark.linux
+def test_function_named_like_one_of_the_c_library_is_the_notebooks(kernel):
+    """glibc exports step() and advance() (from <regexp.h>); the host loaded it before any cell."""
+    kernel.ok("#include <stdio.h>\ndouble t;\nvoid step(double dt) { t += dt; }", "step")
+    assert kernel.ok('step(0.5); printf("%g\\n", t);').stdout == "0.5\n"
+
+
+@pytest.mark.linux
 def test_pointer_into_an_earlier_library_stays_valid(kernel):
     kernel.ok("#include <stdio.h>\nconst char *message;", "message")
     kernel.ok('message = "set in an earlier cell";')

@@ -83,6 +83,7 @@ file name, `In[3]` after Jupyter's execution count when it last ran, which faile
 about earlier definitions name too: `In[3]:6  FAILED  requires n >= 0`. TinyCC 0.9.27 writes no DWARF: with it
 globals are compared by the names and sizes in the symbol table alone. Newer TinyCC writes a function's
 statics at file scope without saying whose, so two of the same name are not carried.
+[examples/state.ipynb](examples/state.ipynb) walks through all of this: what is carried, what starts again, and why.
 
 Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
 checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
@@ -445,7 +446,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
-| [test_host.py](tests/test_host.py) | Live output, kinds of globals, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
+| [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
@@ -458,7 +459,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb` and `testing.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb` and `state.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.
