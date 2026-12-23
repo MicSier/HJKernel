@@ -257,6 +257,24 @@ def compiler(request):
     return request.param
 
 
+def writes_dwarf(compiler, tmp_path):
+    """Whether the compiler writes the DWARF debug information types come from (TinyCC 0.9.27 does not)."""
+    src, lib = os.path.join(tmp_path, "probe.c"), os.path.join(tmp_path, "probe.so")
+    with open(src, "w") as f:
+        f.write("int probe;\n")
+    flag = "-gdwarf" if compiler == "tcc" else "-g"
+    subprocess.run([compiler, flag, "-shared", "-fPIC", "-o", lib, src], check=True, capture_output=True)
+    with open(lib, "rb") as f:
+        return b".debug_info" in f.read()
+
+
+@pytest.fixture
+def typed(compiler, tmp_path):
+    """For tests of what the kernel reads from debug information."""
+    if not writes_dwarf(compiler, tmp_path):
+        pytest.skip(f"{compiler} writes no DWARF: globals are compared by size alone")
+
+
 @pytest.fixture
 def kernel(start, compiler):
     """The C kernel, building cells with the compiler of this run."""

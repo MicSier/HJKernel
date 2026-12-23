@@ -76,8 +76,10 @@ typedef struct {
                        // #line file it is defined in, the defining cell's
     size_t addr, size; // addr: where it is in its library
     bool twice;        // another global has the name (TinyCC writes a function's statics at file scope)
+    int line;          // where it is defined in file
+    struct DwarfType *dtype; // its type, in the Globals' dwarf (NULL in a copy)
 } Global;
-typedef struct { Global *items; size_t count, capacity; } Globals;
+typedef struct { Global *items; size_t count, capacity; struct Dwarf *dwarf; } Globals; // dwarf: owned
 typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
 typedef struct { Saved *items; size_t count, capacity; } History;
 typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
@@ -933,6 +935,11 @@ static void clear_globals(Globals *globals)
         free(globals->items[i].file);
     }
     globals->count = 0;
+#ifdef __linux__
+    if (globals->dwarf) dwarf_free(globals->dwarf);
+#endif
+    free(globals->dwarf);
+    globals->dwarf = NULL;
 }
 
 static Global copy_global(const Global *g)
@@ -941,6 +948,7 @@ static Global copy_global(const Global *g)
     c.name = copy(g->name);
     c.type = g->type ? copy(g->type) : NULL;
     c.file = g->file ? copy(g->file) : NULL;
+    c.dtype = NULL;
     return c;
 }
 
@@ -1093,13 +1101,19 @@ static void read_globals(const char *path, Globals *out)
         type_words(g->type, &words, 0);
         sb_append_null(&words);
         Global x = { copy(g->function ? temp_sprintf("%s::%s", g->function, g->name) : g->name), words.items,
-                     copy(g->file ? g->file : ""), g->address, size, false };
+                     copy(g->file ? g->file : ""), g->address, size, false, g->line, g->type };
         Global *same = find_global(out, x.name);
-        if (same) same->twice = true;
-        if (same) clear_globals(&(Globals){ &x, 1, 1 });
-        else da_append(out, x);
+        if (same) {
+            same->twice = true;
+            free(x.name);
+            free(x.type);
+            free(x.file);
+        } else {
+            da_append(out, x);
+        }
     }
-    if (dwarf) dwarf_free(&d);
+    if (dwarf) out->dwarf = malloc(sizeof d);
+    if (dwarf) *out->dwarf = d; // the globals' types live in it
     for (size_t i = 0; ok && !dwarf && i < eh.e_shnum && copy_out(&file, eh.e_shoff + i * sizeof sh, &sh, sizeof sh); i++) {
         if (sh.sh_type != SHT_SYMTAB || !copy_out(&file, eh.e_shoff + sh.sh_link * sizeof sh, &symbol_names, sizeof sh)) continue;
         for (size_t k = 0; k < sh.sh_size / sizeof sym && copy_out(&file, sh.sh_offset + k * sizeof sym, &sym, sizeof sym); k++) {
@@ -1556,6 +1570,250 @@ static void show_checks(const char *test, const char *end, const char *display, 
 }
 #endif
 
+#ifdef __linux__
+static const DwarfType *bare(const DwarfType *t) // without typedefs and qualifiers
+{
+    while (t && (t->kind == DW_TYPEDEF || t->kind == DW_CONST || t->kind == DW_VOLATILE || t->kind == DW_RESTRICT))
+        t = t->target;
+    return t;
+}
+
+static uint64_t little_endian(const unsigned char *b, size_t n)
+{
+    uint64_t v = 0;
+    for (size_t i = n > 8 ? 8 : n; i-- > 0;) v = v << 8 | b[i];
+    return v;
+}
+
+// A number of a base type, from its bytes: "3", "-1", "2.5", "true", "65 'A'".
+static void base_value(const DwarfType *t, const unsigned char *b, String_Builder *sb)
+{
+    const char *name = t->name ? t->name : "";
+    bool is_unsigned = strstr(name, "unsigned") != NULL;
+    uint64_t u = little_endian(b, t->size);
+    int64_t i = t->size < 8 && !is_unsigned && (u >> (8 * t->size - 1) & 1) ? (int64_t)(u | ~0ull << 8 * t->size) : (int64_t)u;
+    if (strstr(name, "complex")) {
+        sb_append_cstr(sb, "(complex)");
+    } else if (strcmp(name, "float") == 0 && t->size == 4) {
+        float f;
+        memcpy(&f, b, 4);
+        sb_appendf(sb, "%.6g", f);
+    } else if (strcmp(name, "double") == 0 && t->size == 8) {
+        double d;
+        memcpy(&d, b, 8);
+        sb_appendf(sb, "%.6g", d);
+    } else if (strcmp(name, "long double") == 0 && t->size == sizeof(long double)) {
+        long double d;
+        memcpy(&d, b, sizeof d);
+        sb_appendf(sb, "%.6Lg", d);
+    } else if (strcmp(name, "_Bool") == 0 || strcmp(name, "bool") == 0) {
+        sb_append_cstr(sb, u ? "true" : "false");
+    } else if (strstr(name, "char") && t->size == 1) {
+        if (is_unsigned) sb_appendf(sb, "%llu", (unsigned long long)u);
+        else sb_appendf(sb, "%lld", (long long)i);
+        if (u >= 32 && u < 127) sb_appendf(sb, u == '\'' || u == '\\' ? " '\\%c'" : " '%c'", (int)u);
+    } else if (is_unsigned) {
+        sb_appendf(sb, "%llu", (unsigned long long)u);
+    } else {
+        sb_appendf(sb, "%lld", (long long)i);
+    }
+}
+
+// A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
+// struct, a char array as a string. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
+static void preview(const DwarfType *t, const unsigned char *b, size_t n, String_Builder *sb, int depth)
+{
+    t = bare(t);
+    size_t size = t ? dwarf_size(t) : n;
+    if (!t || t->kind == DW_VOID || t->kind == DW_FUNCTION || (size > n && t->kind != DW_ARRAY && t->kind != DW_STRUCT)) {
+        for (size_t i = 0; i < n && i < 16; i++) sb_appendf(sb, "%02x%s", b[i], i + 1 < n && i < 15 ? " " : n > 16 ? " ..." : "");
+        return;
+    }
+    if (t->kind == DW_BASE) {
+        base_value(t, b, sb);
+    } else if (t->kind == DW_ENUM) {
+        uint64_t u = little_endian(b, size);
+        long long v = size < 8 && (u >> (8 * size - 1) & 1) ? (long long)(u | ~0ull << 8 * size) : (long long)u;
+        const char *name = NULL;
+        for (size_t i = 0; i < t->member_count && !name; i++)
+            if (t->members[i].offset == v) name = t->members[i].name;
+        if (name) sb_appendf(sb, "%s", name);
+        else sb_appendf(sb, "%lld", v);
+    } else if (t->kind == DW_POINTER) {
+        uint64_t p = little_endian(b, size);
+        if (p) sb_appendf(sb, "0x%llx", (unsigned long long)p);
+        else sb_append_cstr(sb, "NULL");
+    } else if (t->kind == DW_ARRAY && t->dims > 1 && t->counts[0] > 0) { // int [3][2]: rows of int [2]
+        DwarfType row = *t;
+        row.counts++, row.dims--, row.size = size / (size_t)t->counts[0];
+        sb_append_cstr(sb, "{");
+        for (long long i = 0; i < t->counts[0] && i < 8 && (size_t)i * row.size < n; i++) {
+            if (i) sb_append_cstr(sb, ", ");
+            preview(&row, b + i * row.size, n - i * row.size, sb, depth);
+        }
+        sb_append_cstr(sb, t->counts[0] > 8 ? ", ...}" : "}");
+    } else if (t->kind == DW_ARRAY) {
+        const DwarfType *e = bare(t->target);
+        size_t each = dwarf_size(e), count = each ? size / each : 0;
+        if (count > n / (each ? each : 1)) count = n / (each ? each : 1);
+        if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")) { // a string
+            sb_append_cstr(sb, "\"");
+            size_t i = 0;
+            for (; i < count && i < 40 && b[i]; i++) {
+                if (b[i] == '"' || b[i] == '\\') sb_appendf(sb, "\\%c", b[i]);
+                else if (b[i] >= 32 && b[i] < 127) da_append(sb, (char)b[i]);
+                else sb_appendf(sb, "\\x%02x", b[i]);
+            }
+            sb_append_cstr(sb, i < count && b[i] ? "\"..." : "\"");
+            return;
+        }
+        sb_append_cstr(sb, "{");
+        for (size_t i = 0; i < count && i < 8; i++) {
+            if (i) sb_append_cstr(sb, ", ");
+            if (depth > 0) { sb_append_cstr(sb, "..."); break; }
+            preview(e, b + i * each, each, sb, depth + 1);
+        }
+        if (count > 8 && depth == 0) sb_append_cstr(sb, ", ...");
+        sb_append_cstr(sb, "}");
+    } else if (t->kind == DW_STRUCT || t->kind == DW_UNION) {
+        if (depth > 0 || t->member_count == 0) { sb_append_cstr(sb, "{...}"); return; }
+        sb_append_cstr(sb, "{");
+        for (size_t i = 0; i < t->member_count && i < 8; i++) {
+            const DwarfMember *m = &t->members[i];
+            size_t at = m->offset > 0 ? (size_t)m->offset : 0;
+            sb_appendf(sb, "%s%s = ", i ? ", " : "", m->name ? m->name : "?");
+            if (at >= n) {
+                sb_append_cstr(sb, "...");
+            } else if (m->bit_size) {
+                uint64_t bits = little_endian(b + at, n - at) >> m->bit_offset;
+                sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
+            } else {
+                preview(m->type, b + at, n - at, sb, depth + 1);
+            }
+        }
+        if (t->member_count > 8) sb_append_cstr(sb, ", ...");
+        sb_append_cstr(sb, "}");
+    }
+}
+
+// Where a global's definition stands in the notebook, for the order of //%whos: its cell's place, then its line.
+static size_t def_place(const Global *g)
+{
+    for (size_t i = 0; g->file && i < defs.count; i++)
+        if (strcmp(defs.items[i].file, g->file) == 0) return i;
+    return defs.count;
+}
+
+static int by_place(const void *a, const void *b)
+{
+    const Global *x = *(Global *const *)a, *y = *(Global *const *)b;
+    size_t px = def_place(x), py = def_place(y);
+    if (px != py) return px < py ? -1 : 1;
+    if (x->line != y->line) return x->line < y->line ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+// "//%whos": a table of the globals in the workspace, in notebook order, with type, size, defining cell and a
+// preview of the value, which the host reads for us.
+static bool whos(const char *code, String_Builder *error)
+{
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_eq(line, sv_from_cstr("//%whos")) || sv_trim(rest).count > 0) {
+        sb_append_cstr(error, "//%whos must be alone in its cell");
+        return false;
+    }
+    if (!host_ready() || workspace.count == 0) {
+        send_text("stdout", "no globals yet: they appear once a statement cell has run\n");
+        return true;
+    }
+    Global **order = malloc(workspace.count * sizeof *order);
+    String_Builder request = {0}, answer = {0}, html = {0}, plain = {0}, json = {0}, value = {0};
+    for (size_t i = 0; i < workspace.count; i++) {
+        order[i] = &workspace.items[i];
+        sb_appendf(&request, "r %zx %zu\n", order[i]->addr, order[i]->size < 4096 ? order[i]->size : 4096);
+    }
+    qsort(order, workspace.count, sizeof *order, by_place);
+    sb_append_null(&request);
+    send_command("read", request.items);
+    Answer a = host_answer(true, &answer);
+    bool ok = a == HOST_OK;
+    if (!ok) sb_append_cstr(error, a == HOST_ERROR ? answer.items : "the host process ended");
+    if (!ok && a != HOST_ERROR) forget_workspace();
+
+    // The answer has a line per global, in workspace order: find each one's.
+    char **lines = calloc(workspace.count, sizeof *lines);
+    char *p = answer.items;
+    for (size_t i = 0; ok && i < workspace.count && p && *p; i++) {
+        lines[i] = p;
+        p = strchr(p, '\n');
+        if (p) *p++ = '\0';
+    }
+    sb_append_cstr(&html, "<table>\n<tr><th style=\"text-align: left\">name</th><th style=\"text-align: left\">type</th>"
+                          "<th>size</th><th style=\"text-align: left\">cell</th><th style=\"text-align: left\">value</th></tr>\n");
+    size_t width[4] = { 4, 4, 4, 4 };
+    char type[256];
+    for (size_t k = 0; ok && k < workspace.count; k++) {
+        Global *g = order[k];
+        if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
+        else type[0] = '\0';
+        size_t w[4] = { strlen(g->name), strlen(type), strlen(temp_sprintf("%zu", g->size)), strlen(g->file ? g->file : "") };
+        for (int c = 0; c < 4; c++) if (w[c] > width[c]) width[c] = w[c];
+    }
+    sb_appendf(&plain, "%-*s  %-*s  %*s  %-*s  value\n", (int)width[0], "name", (int)width[1], "type", (int)width[2], "size",
+               (int)width[3], "cell");
+    for (size_t k = 0; ok && k < workspace.count; k++) {
+        Global *g = order[k];
+        const char *hex = lines[g - workspace.items];
+        value.count = 0;
+        if (!hex || *hex == '-') {
+            sb_append_cstr(&value, "(cannot be read)");
+        } else {
+            size_t n = strlen(hex) / 2;
+            unsigned char *bytes = malloc(n ? n : 1);
+            for (size_t i = 0; i < n; i++) sscanf(hex + 2 * i, "%2hhx", &bytes[i]);
+            preview(g->dtype, bytes, n, &value, 0);
+            free(bytes);
+        }
+        sb_append_null(&value);
+        if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
+        else type[0] = '\0';
+        const char *cell = g->file ? g->file : "";
+        sb_appendf(&plain, "%-*s  %-*s  %*zu  %-*s  %s\n", (int)width[0], g->name, (int)width[1], type, (int)width[2], g->size,
+                   (int)width[3], cell, value.items);
+        sb_append_cstr(&html, "<tr><td style=\"text-align: left\"><code>");
+        append_escaped(&html, g->name, false);
+        sb_append_cstr(&html, "</code></td><td style=\"text-align: left\"><code>");
+        append_escaped(&html, type, false);
+        sb_appendf(&html, "</code></td><td>%zu</td><td style=\"text-align: left\">", g->size);
+        append_escaped(&html, cell, false);
+        sb_append_cstr(&html, "</td><td style=\"text-align: left\"><code>");
+        append_escaped(&html, value.items, false);
+        sb_append_cstr(&html, "</code></td></tr>\n");
+    }
+    if (ok) {
+        sb_append_cstr(&html, "</table>");
+        sb_append_null(&html);
+        sb_append_null(&plain);
+        sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+        append_escaped(&json, html.items, true);
+        sb_append_cstr(&json, "\", \"text/plain\": \"");
+        append_escaped(&json, plain.items, true);
+        sb_append_cstr(&json, "\"}, \"metadata\": {}}");
+        send_frame("display", json.items, json.count);
+    }
+    free(order);
+    free(lines);
+    sb_free(request);
+    sb_free(answer);
+    sb_free(html);
+    sb_free(plain);
+    sb_free(json);
+    sb_free(value);
+    return ok;
+}
+#endif
+
 // The value of a line "<magic> <word>" in code, e.g. "//%name: setup": a word of letters, digits, _ and -.
 // NULL when there is no such line, "" when its value is not a word.
 static const char *magic_word(const char *code, const char *magic_text)
@@ -1793,6 +2051,13 @@ static void run_cell(const char *id, const char *code)
         sb_append_cstr(&error, "//%undo needs the host process, which Windows does not have yet");
 #else
         ok = undo(code, &error);
+#endif
+    } else if (has_magic(code, "//%whos")) {
+#ifdef __linux__
+        ok = whos(code, &error);
+#else
+        ok = false;
+        sb_append_cstr(&error, "//%whos reads the globals of the host process, which only Linux carries between cells");
 #endif
     } else if (!uses_ok) {
         ok = false;
