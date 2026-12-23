@@ -88,6 +88,14 @@ def test_testing_example_reproduces_its_outputs(bench, compiler):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+@pytest.mark.linux
+def test_state_example_reproduces_its_outputs(bench, compiler):
+    """state.ipynb: globals carried between cells, which only Linux does."""
+    nb = nbformat.read(os.path.join(HERE, "..", "examples", "state.ipynb"), as_version=4)
+    r, _ = bench(nb, "-n", "1", compiler=compiler)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 @pytest.fixture
 def rg_notebook():
     """RG's notebook (github.com/MicSier/RG next to this repository, or at $RG_DIR) as committed, so that

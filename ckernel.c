@@ -434,6 +434,9 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
     if (kind == LIBRARY) cmd_append(&cmd, tcc ? "-gdwarf" : "-g"); // for read_globals(); TinyCC 0.9.27: a symbol table
 #  ifdef __linux__
+    // The cell's calls go to the notebook's functions, not to the C library's of the same name, which the host
+    // loaded first: glibc still exports step() and advance() from the old <regexp.h>.
+    if (kind == LIBRARY) cmd_append(&cmd, "-Wl,-Bsymbolic");
     // Report a missing function now, not at load time (TinyCC has no such option).
     if (kind == LIBRARY && !tcc) cmd_append(&cmd, "-Wl,--no-undefined");
 #  endif
