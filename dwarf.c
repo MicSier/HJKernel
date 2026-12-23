@@ -663,6 +663,26 @@ static void dwarf_free(Dwarf *d)
 }
 
 // Reads the globals of the ELF64 file at path, sorted by address. On failure, error says why.
+// TinyCC leaves the address of an external global 0 in a shared library's debug information (its relocation is
+// for a loader, which does not read debug information): the symbol table has it.
+static void dwarf__symbol_addresses(const unsigned char *file, size_t size, Dwarf *out)
+{
+    DwarfSection symbols, names;
+    if (!dwarf__section(file, size, ".symtab", &symbols) || !dwarf__section(file, size, ".strtab", &names)) return;
+    for (size_t i = 0; i < out->count; i++) {
+        DwarfGlobal *g = &out->globals[i];
+        size_t length = strlen(g->name);
+        for (size_t k = 0; g->address == 0 && !g->function && k + 24 <= symbols.size; k += 24) { // Elf64_Sym
+            const unsigned char *sym = symbols.data + k;
+            uint32_t name;
+            memcpy(&name, sym, 4);
+            if ((sym[4] & 0xf) != 1 || name >= names.size || names.size - name <= length // STT_OBJECT
+                || memcmp(names.data + name, g->name, length + 1) != 0) continue;
+            memcpy(&g->address, sym + 8, 8);
+        }
+    }
+}
+
 static bool dwarf_read(const char *path, Dwarf *out, char *error, size_t error_size)
 {
     memset(out, 0, sizeof *out);
@@ -721,6 +741,7 @@ static bool dwarf_read(const char *path, Dwarf *out, char *error, size_t error_s
                 if (r.dies[p].tag == TAG_subprogram) { g->function = dwarf__name(&r, p); break; }
             out->count++;
         }
+        dwarf__symbol_addresses(file, (size_t)size, out);
         qsort(out->globals, out->count, sizeof *out->globals, dwarf__by_address);
     }
     free(r.dies);
