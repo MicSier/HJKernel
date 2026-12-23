@@ -44,6 +44,18 @@ def test_the_fixture_reads_the_same_from_every_compiler(cc, flags, tmp_path):
     assert r.returncode == 0, r.stderr
     with open(os.path.join(HERE, "dwarf", "fixture-tcc.txt" if cc == "tcc" else "fixture.txt")) as f:
         assert normal(r.stdout) == normal(f.read())
+    # Addresses, which normal() leaves out, are the symbol table's (the C kernel copies values by them).
+    symbols = {}
+    for line in subprocess.run(["nm", lib], capture_output=True, text=True, check=True).stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in "bBdDrR":
+            for word in parts[2].split("."):  # gcc names a function's static calls.0, clang tick.calls
+                symbols.setdefault(word, set()).add(int(parts[0], 16))
+    addresses = {}
+    for line in r.stdout.partition("\n\n")[0].splitlines():
+        name, address = line.split()[:2]
+        addresses[name.split("::")[-1]] = int(address, 16)
+    assert {n: a for n, a in addresses.items() if a not in symbols.get(n, ())} == {}
 
 
 @pytest.mark.linux

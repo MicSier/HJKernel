@@ -68,6 +68,8 @@ typedef struct { char *id, *code, *name; bool needs_cc; Uses uses; char *file; }
 // needs_cc: TinyCC rejected it, cc did not; name: of its //%name: line, or NULL; file: its name in #line, which
 // compilers' messages and debug information give: "In[3]" after Jupyter's execution count, new at every run
 typedef struct { Def *items; size_t count, capacity; } Defs;
+typedef struct { char *file, *id; } FileOwner; // a #line file a definition was compiled under, and the definition
+typedef struct { FileOwner *items; size_t count, capacity; } FileOwners;
 typedef struct {
     char *name;        // "count", or "f::count" for a static in function f
     char *type, *file; // from debug information (NULL without): its type in words (see type_words()), and the
@@ -82,6 +84,7 @@ typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
 typedef enum { CELL_FAILED, CELL_DEFINITION, CELL_STATEMENT, CELL_PROGRAM } Built;
 
 static Defs defs = {0};
+static FileOwners file_owners = {0};  // every Def.file there was: a checkpoint may hold globals from any of them
 static String_Builder source = {0};   // the program last written by write_source()
 static char dir[1024];               // scratch directory for the generated source, binary and captured output
 static String_Builder failures = {0}; // what nob reports about failed commands ("exited with exit code 3", ...)
@@ -247,6 +250,8 @@ static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, 
     d->name = name ? copy(name) : NULL;
     free(d->file);
     d->file = copy(cell_count[0] ? temp_sprintf("In[%s]", cell_count) : temp_sprintf("cell %d", cells_run));
+    FileOwner owner = { copy(d->file), copy(id) };
+    da_append(&file_owners, owner);
 }
 
 static void remove_def(const char *id)
@@ -1157,13 +1162,15 @@ static void plan_copies(Globals *from, Globals *next, String_Builder *copies)
 }
 
 // A definition cell was run again: the globals it defines start again from their initializers. Prints a line
-// for each one that had a value. They are the globals in its previous #line file (file), or without debug
-// information, those the definitions before it gain from it, found by compiling them with and without it.
-static void reset_globals_of(const char *id, const char *file)
+// for each one that had a value. They are the globals in a #line file it had, or without debug information,
+// those the definitions before it gain from it, found by compiling them with and without it.
+static void reset_globals_of(const char *id)
 {
     for (size_t i = 0; workspace.items[0].file && i < workspace.count; i++) {
-        const char *name = workspace.items[i].name;
-        if (strcmp(workspace.items[i].file, file) != 0 || find_global(&resets, name)) continue;
+        const char *name = workspace.items[i].name, *owner = NULL;
+        for (size_t k = 0; k < file_owners.count && !owner; k++)
+            if (strcmp(file_owners.items[k].file, workspace.items[i].file) == 0) owner = file_owners.items[k].id;
+        if (!owner || strcmp(owner, id) != 0 || find_global(&resets, name)) continue;
         Global reset = { .name = copy(name) };
         da_append(&resets, reset);
         send_text("stderr", temp_sprintf("reset: %s (definition re-run)\n", name));
@@ -1852,20 +1859,17 @@ static void run_cell(const char *id, const char *code)
             sb_append_cstr(&error, "a //%name: line belongs in a definition or statement cell");
         }
         if (ok && built == CELL_DEFINITION) {
-            Def *before = find_def(id);
-            bool again = before != NULL;
-            char *file = again ? copy(before->file) : NULL;
+            bool again = find_def(id) != NULL;
             set_def(id, code, fell_back, cell_uses, name);
             cell_uses = (Uses){0};
 #ifndef _WIN32
             end_host_if_uses_changed();
 #endif
 #ifdef __linux__
-            if (again && workspace.count > 0) reset_globals_of(id, file);
+            if (again && workspace.count > 0) reset_globals_of(id);
 #else
             (void)again;
 #endif
-            free(file);
 #ifndef _WIN32
             if (name) retest(name);
 #endif
