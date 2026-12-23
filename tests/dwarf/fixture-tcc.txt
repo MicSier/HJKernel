@@ -16,8 +16,9 @@ outer                    ADDR  32  fixture.c:27         struct Outer
 callback                 ADDR  8  fixture.c:28         int (*)(double, char *)
 handlers                 ADDR  16  fixture.c:29         void *[2]
 done                     ADDR  1  fixture.c:30         bool
+weights                  ADDR  16  fixture.c:31         double [2]
 ratio                    ADDR  8  fixture.c:13         double
-calls                    ADDR  4  fixture.c:34         int
+calls                    ADDR  4  fixture.c:35         int
 
 enum Color, 4 bytes
   RED = 0

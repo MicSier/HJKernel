@@ -54,8 +54,13 @@ typedef struct {
     void *arena; // everything above lives here
 } Dwarf;
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define DWARF__OPTIONAL __attribute__((unused)) // a file that includes this one may leave it out
+#else
+#  define DWARF__OPTIONAL
+#endif
 static size_t dwarf_size(const DwarfType *t);
-static void dwarf_type_name(const DwarfType *t, char *buffer, size_t size);
+static void dwarf_type_name(const DwarfType *t, char *buffer, size_t size) DWARF__OPTIONAL;
 
 // ---- implementation ----
 
@@ -658,6 +663,26 @@ static void dwarf_free(Dwarf *d)
 }
 
 // Reads the globals of the ELF64 file at path, sorted by address. On failure, error says why.
+// TinyCC leaves the address of an external global 0 in a shared library's debug information (its relocation is
+// for a loader, which does not read debug information): the symbol table has it.
+static void dwarf__symbol_addresses(const unsigned char *file, size_t size, Dwarf *out)
+{
+    DwarfSection symbols, names;
+    if (!dwarf__section(file, size, ".symtab", &symbols) || !dwarf__section(file, size, ".strtab", &names)) return;
+    for (size_t i = 0; i < out->count; i++) {
+        DwarfGlobal *g = &out->globals[i];
+        size_t length = strlen(g->name);
+        for (size_t k = 0; g->address == 0 && !g->function && k + 24 <= symbols.size; k += 24) { // Elf64_Sym
+            const unsigned char *sym = symbols.data + k;
+            uint32_t name;
+            memcpy(&name, sym, 4);
+            if ((sym[4] & 0xf) != 1 || name >= names.size || names.size - name <= length // STT_OBJECT
+                || memcmp(names.data + name, g->name, length + 1) != 0) continue;
+            memcpy(&g->address, sym + 8, 8);
+        }
+    }
+}
+
 static bool dwarf_read(const char *path, Dwarf *out, char *error, size_t error_size)
 {
     memset(out, 0, sizeof *out);
@@ -716,6 +741,7 @@ static bool dwarf_read(const char *path, Dwarf *out, char *error, size_t error_s
                 if (r.dies[p].tag == TAG_subprogram) { g->function = dwarf__name(&r, p); break; }
             out->count++;
         }
+        dwarf__symbol_addresses(file, (size_t)size, out);
         qsort(out->globals, out->count, sizeof *out->globals, dwarf__by_address);
     }
     free(r.dies);
@@ -760,7 +786,11 @@ static void dwarf__decl(const DwarfType *t, const char *inner, char *out, size_t
         return;
     case DW_CONST: case DW_VOLATILE: case DW_RESTRICT: {
         const char *q = t->kind == DW_CONST ? "const" : t->kind == DW_VOLATILE ? "volatile" : "restrict";
-        if (t->target && t->target->kind == DW_POINTER) { // the pointer itself is qualified: "char *const"
+        const DwarfType *e = t->target;
+        while (e && e->kind == DW_ARRAY) e = e->target;
+        if (e != t->target && e && e->kind == t->kind) { // gcc qualifies an array and its elements: say it once
+            dwarf__decl(t->target, inner, out, size, depth + 1);
+        } else if (t->target && t->target->kind == DW_POINTER) { // the pointer itself is qualified: "char *const"
             dwarf__fmt(next, sizeof next, inner[0] ? "%s %s" : "%s", q, inner);
             dwarf__decl(t->target, next, out, size, depth + 1);
         } else {

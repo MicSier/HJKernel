@@ -28,6 +28,7 @@ struct Outer outer;
 int (*callback)(double, const char *);
 void (*handlers[2])(void);
 _Bool done;
+const double weights[2] = { 1, 2 };
 
 int tick(void)
 {

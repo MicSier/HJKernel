@@ -56,6 +56,7 @@
 #  ifdef __linux__
 #    include <elf.h>
 #    include <sys/prctl.h>
+#    include "dwarf.c" // globals and their types from the cells' debug information
 #  endif
 #  define NULL_DEVICE "/dev/null"
 #  define EXE ""
@@ -63,10 +64,19 @@
 
 typedef struct { char *spec, *path, *cflags; bool system, built; } Use; // a //%use: line, its library, its headers' flags
 typedef struct { Use *items; size_t count, capacity; } Uses;
-typedef struct { char *id, *code, *name; bool needs_cc; Uses uses; } Def; // needs_cc: TinyCC rejected it, cc did not;
-                                                                   // name: of its //%name: line, or NULL
+typedef struct { char *id, *code, *name; bool needs_cc; Uses uses; char *file; } Def;
+// needs_cc: TinyCC rejected it, cc did not; name: of its //%name: line, or NULL; file: its name in #line, which
+// compilers' messages and debug information give: "In[3]" after Jupyter's execution count, new at every run
 typedef struct { Def *items; size_t count, capacity; } Defs;
-typedef struct { char *name; size_t addr, size; } Global; // addr: where it is in its library
+typedef struct { char *file, *id; } FileOwner; // a #line file a definition was compiled under, and the definition
+typedef struct { FileOwner *items; size_t count, capacity; } FileOwners;
+typedef struct {
+    char *name;        // "count", or "f::count" for a static in function f
+    char *type, *file; // from debug information (NULL without): its type in words (see type_words()), and the
+                       // #line file it is defined in, the defining cell's
+    size_t addr, size; // addr: where it is in its library
+    bool twice;        // another global has the name (TinyCC writes a function's statics at file scope)
+} Global;
 typedef struct { Global *items; size_t count, capacity; } Globals;
 typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
 typedef struct { Saved *items; size_t count, capacity; } History;
@@ -74,11 +84,14 @@ typedef enum { CHECK, OBJECT, LIBRARY, PROGRAM } Build;
 typedef enum { CELL_FAILED, CELL_DEFINITION, CELL_STATEMENT, CELL_PROGRAM } Built;
 
 static Defs defs = {0};
+static FileOwners file_owners = {0};  // every Def.file there was: a checkpoint may hold globals from any of them
 static String_Builder source = {0};   // the program last written by write_source()
 static char dir[1024];               // scratch directory for the generated source, binary and captured output
 static String_Builder failures = {0}; // what nob reports about failed commands ("exited with exit code 3", ...)
 static Globals workspace = {0};       // globals of the library loaded last in the host: where the values are
 static Globals resets = {0};          // names whose values the next library does not take over
+static char cell_count[32];           // Jupyter's execution count of the cell in progress ("": none came)
+static int cells_run;                 // cells run in this session: names a definition without a count
 static History saved = {0};           // one per host checkpoint, the newest last: the workspace before a cell
 static char session_cc[256];          // the compiler chosen for the session (see main())
 static const char *build_cc;          // the compiler of the build in progress
@@ -230,11 +243,15 @@ static void set_def(const char *id, const char *code, bool needs_cc, Uses uses, 
         d->needs_cc = needs_cc;
         d->uses = uses;
     } else {
-        Def new_def = { copy(id), copy(code), NULL, needs_cc, uses };
+        Def new_def = { copy(id), copy(code), NULL, needs_cc, uses, NULL };
         da_append(&defs, new_def);
         d = &defs.items[defs.count - 1];
     }
     d->name = name ? copy(name) : NULL;
+    free(d->file);
+    d->file = copy(cell_count[0] ? temp_sprintf("In[%s]", cell_count) : temp_sprintf("cell %d", cells_run));
+    FileOwner owner = { copy(d->file), copy(id) };
+    da_append(&file_owners, owner);
 }
 
 static void remove_def(const char *id)
@@ -244,6 +261,7 @@ static void remove_def(const char *id)
     free(d->id);
     free(d->code);
     free(d->name);
+    free(d->file);
     free_uses(&d->uses);
     memmove(d, d + 1, (size_t)(defs.items + defs.count - (d + 1)) * sizeof(Def));
     defs.count--;
@@ -300,7 +318,7 @@ static bool write_source(const char *path, const char *id, const char *code, con
     bool placed = false;
     for (size_t i = 0; i < defs.count; i++) {
         if (strcmp(defs.items[i].id, id) != 0) {
-            sb_appendf(sb, "#line 1 \"definitions\"\n%s\n", defs.items[i].code);
+            sb_appendf(sb, "#line 1 \"%s\"\n%s\n", defs.items[i].file, defs.items[i].code);
         } else if (!function) {
             sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
             placed = true;
@@ -319,7 +337,7 @@ static bool write_prefix(const char *path, const char *id, bool with_it)
     for (size_t i = 0; i < defs.count; i++) {
         bool it = strcmp(defs.items[i].id, id) == 0;
         if (it && !with_it) break;
-        sb_appendf(&source, "#line 1 \"definitions\"\n%s\n", defs.items[i].code);
+        sb_appendf(&source, "#line 1 \"%s\"\n%s\n", defs.items[i].file, defs.items[i].code);
         if (it) break;
     }
     return write_entire_file(path, source.items, source.count);
@@ -414,7 +432,7 @@ static bool compile(const char *src, const char *target, Build kind, String_Buil
     if (plot_lines(sb_to_sv(source), &interactive, NULL) && interactive) cmd_append(&cmd, "-DHJ_PLOT_INTERACTIVE");
     for (size_t i = 0; i < build_uses.count; i++) append_words(&cmd, build_uses.items[i].cflags);
     if (kind == LIBRARY) cmd_append(&cmd, "-shared", "-fPIC");
-    if (kind == LIBRARY && tcc) cmd_append(&cmd, "-g"); // else TinyCC keeps no symbol table for read_globals()
+    if (kind == LIBRARY) cmd_append(&cmd, tcc ? "-gdwarf" : "-g"); // for read_globals(); TinyCC 0.9.27: a symbol table
 #  ifdef __linux__
     // Report a missing function now, not at load time (TinyCC has no such option).
     if (kind == LIBRARY && !tcc) cmd_append(&cmd, "-Wl,--no-undefined");
@@ -906,8 +924,21 @@ static Global *find_global(Globals *globals, const char *name)
 
 static void clear_globals(Globals *globals)
 {
-    for (size_t i = 0; i < globals->count; i++) free(globals->items[i].name);
+    for (size_t i = 0; i < globals->count; i++) {
+        free(globals->items[i].name);
+        free(globals->items[i].type);
+        free(globals->items[i].file);
+    }
     globals->count = 0;
+}
+
+static Global copy_global(const Global *g)
+{
+    Global c = *g;
+    c.name = copy(g->name);
+    c.type = g->type ? copy(g->type) : NULL;
+    c.file = g->file ? copy(g->file) : NULL;
+    return c;
 }
 
 static void free_globals(Globals *globals)
@@ -982,8 +1013,62 @@ static bool copy_out(const String_Builder *file, size_t off, void *out, size_t s
     return true;
 }
 
-// The writable globals with C names in an ELF file (a shared library or an object file), from its symbol
-// table. Constants, thread-locals and .data.rel.ro (made read-only after loading) are left out.
+// The type in words that mean the same bytes for every compiler, to compare a global's type in two libraries:
+// "struct P{a@0:int b@4:float}", "[3]*char". Typedef names and qualifiers are left out (TinyCC keeps neither),
+// and a pointer to a struct names the struct without its fields, so that a list's type does not loop.
+static void type_words(const DwarfType *t, String_Builder *sb, int depth)
+{
+    while (t && (t->kind == DW_TYPEDEF || t->kind == DW_CONST || t->kind == DW_VOLATILE || t->kind == DW_RESTRICT))
+        t = t->target;
+    if (!t || t->kind == DW_VOID || t->kind == DW_FUNCTION || depth > 16) { // TinyCC: a function pointer as void *
+        sb_append_cstr(sb, "?");
+        return;
+    }
+    const char *word = t->kind == DW_STRUCT ? "struct" : t->kind == DW_UNION ? "union" : t->kind == DW_ENUM ? "enum" : NULL;
+    if (t->kind == DW_BASE) {
+        sb_appendf(sb, "%s", t->name ? t->name : "?");
+    } else if (t->kind == DW_POINTER) {
+        sb_append_cstr(sb, "*");
+        const DwarfType *to = t->target;
+        while (to && (to->kind == DW_TYPEDEF || to->kind == DW_CONST || to->kind == DW_VOLATILE || to->kind == DW_RESTRICT))
+            to = to->target;
+        if (to && (to->kind == DW_STRUCT || to->kind == DW_UNION || to->kind == DW_ENUM))
+            sb_appendf(sb, "%s %s", to->kind == DW_STRUCT ? "struct" : to->kind == DW_UNION ? "union" : "enum", to->name ? to->name : "");
+        else
+            type_words(to, sb, depth + 1);
+    } else if (t->kind == DW_ARRAY) {
+        for (size_t i = 0; i < t->dims; i++) sb_appendf(sb, "[%lld]", t->counts[i]);
+        type_words(t->target, sb, depth + 1);
+    } else if (word) {
+        sb_appendf(sb, "%s %s{", word, t->name ? t->name : "");
+        for (size_t i = 0; i < t->member_count; i++) {
+            const DwarfMember *m = &t->members[i];
+            sb_appendf(sb, "%s%s@%lld", i ? " " : "", m->name ? m->name : "", m->offset);
+            if (m->bit_size) sb_appendf(sb, ".%d:%d", m->bit_offset, m->bit_size);
+            if (t->kind != DW_ENUM) {
+                sb_append_cstr(sb, ":");
+                type_words(m->type, sb, depth + 1);
+            }
+        }
+        sb_append_cstr(sb, "}");
+    }
+}
+
+// Whether the address is in a section of the library that stays writable: not constants, and not .data.rel.ro,
+// which is made read-only after loading.
+static bool writable_at(const String_Builder *file, const Elf64_Ehdr *eh, const Elf64_Shdr *section_names, uint64_t address)
+{
+    Elf64_Shdr sh;
+    for (size_t i = 0; i < eh->e_shnum && copy_out(file, eh->e_shoff + i * sizeof sh, &sh, sizeof sh); i++)
+        if ((sh.sh_flags & SHF_ALLOC) && address >= sh.sh_addr && address < sh.sh_addr + sh.sh_size)
+            return (sh.sh_flags & SHF_WRITE) && strncmp(file->items + section_names->sh_offset + sh.sh_name, ".data.rel.ro", 12) != 0;
+    return false;
+}
+
+// The writable globals with C names in an ELF file (a shared library or an object file). From a library's
+// DWARF debug information when it has some: with each one's type and defining cell, and the statics in
+// functions too. Else (an object file; TinyCC 0.9.27 writes no DWARF) from the symbol table, by size alone.
+// Constants, thread-locals and the statics of the cell itself (in "cell": a statement cell's) are left out.
 static void read_globals(const char *path, Globals *out)
 {
     clear_globals(out);
@@ -991,9 +1076,28 @@ static void read_globals(const char *path, Globals *out)
     Elf64_Ehdr eh;
     Elf64_Shdr sh, section_names, symbol_names, section;
     Elf64_Sym sym;
+    Dwarf d;
+    char error[256];
     bool ok = read_entire_file(path, &file) && copy_out(&file, 0, &eh, sizeof eh) && memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0
               && eh.e_ident[EI_CLASS] == ELFCLASS64 && copy_out(&file, eh.e_shoff + eh.e_shstrndx * sizeof sh, &section_names, sizeof sh);
-    for (size_t i = 0; ok && i < eh.e_shnum && copy_out(&file, eh.e_shoff + i * sizeof sh, &sh, sizeof sh); i++) {
+    bool dwarf = ok && eh.e_type == ET_DYN && dwarf_read(path, &d, error, sizeof error);
+    for (size_t i = 0; dwarf && i < d.count; i++) {
+        DwarfGlobal *g = &d.globals[i];
+        size_t size = dwarf_size(g->type);
+        if (!is_c_name(g->name) || (g->file && strcmp(g->file, "cell") == 0) || size == 0
+            || !writable_at(&file, &eh, &section_names, g->address)) continue;
+        String_Builder words = {0};
+        type_words(g->type, &words, 0);
+        sb_append_null(&words);
+        Global x = { copy(g->function ? temp_sprintf("%s::%s", g->function, g->name) : g->name), words.items,
+                     copy(g->file ? g->file : ""), g->address, size, false };
+        Global *same = find_global(out, x.name);
+        if (same) same->twice = true;
+        if (same) clear_globals(&(Globals){ &x, 1, 1 });
+        else da_append(out, x);
+    }
+    if (dwarf) dwarf_free(&d);
+    for (size_t i = 0; ok && !dwarf && i < eh.e_shnum && copy_out(&file, eh.e_shoff + i * sizeof sh, &sh, sizeof sh); i++) {
         if (sh.sh_type != SHT_SYMTAB || !copy_out(&file, eh.e_shoff + sh.sh_link * sizeof sh, &symbol_names, sizeof sh)) continue;
         for (size_t k = 0; k < sh.sh_size / sizeof sym && copy_out(&file, sh.sh_offset + k * sizeof sym, &sym, sizeof sym); k++) {
             const char *name = file.items + symbol_names.sh_offset + sym.st_name;
@@ -1004,7 +1108,7 @@ static void read_globals(const char *path, Globals *out)
                 if (!(section.sh_flags & SHF_WRITE) || strncmp(file.items + section_names.sh_offset + section.sh_name, ".data.rel.ro", 12) == 0)
                     continue;
             }
-            Global g = { copy(name), sym.st_value, sym.st_size };
+            Global g = { .name = copy(name), .addr = sym.st_value, .size = sym.st_size };
             da_append(out, g);
         }
     }
@@ -1041,21 +1145,37 @@ static bool add_gnu_stack(const char *path)
 }
 
 // The copies that carry the workspace over into the library about to be loaded: every global with the
-// same name and size that is not reset. Prints a line for each global that changed size.
+// same name, size and type (when both libraries say) that is not reset. Prints a line for each one that is not
+// carried for another reason.
 static void plan_copies(Globals *from, Globals *next, String_Builder *copies)
 {
     for (size_t i = 0; i < next->count; i++) {
         Global *g = &next->items[i], *old = find_global(from, g->name);
-        if (!old || find_global(&resets, g->name)) continue;
-        if (old->size == g->size) sb_appendf(copies, "%zx %zx %zx\n", old->addr, g->addr, g->size);
-        else send_text("stderr", temp_sprintf("reset: %s (size changed)\n", g->name));
+        const char *why = NULL;
+        if (!old || find_global(&resets, g->name) || (old->twice && g->twice)) continue;
+        if (old->size != g->size) why = "size changed";
+        else if (old->type && g->type && strcmp(old->type, g->type) != 0) why = "type changed";
+        else if (g->twice) why = "TinyCC names two statics so, and does not say whose";
+        if (why) send_text("stderr", temp_sprintf("reset: %s (%s)\n", g->name, why));
+        else sb_appendf(copies, "%zx %zx %zx\n", old->addr, g->addr, g->size);
     }
 }
 
-// A definition cell was run again: the globals it defines, found by comparing the definitions before it
-// with and without it, start again from their initializers. Prints a line for each one that had a value.
+// A definition cell was run again: the globals it defines start again from their initializers. Prints a line
+// for each one that had a value. They are the globals in a #line file it had, or without debug information,
+// those the definitions before it gain from it, found by compiling them with and without it.
 static void reset_globals_of(const char *id)
 {
+    for (size_t i = 0; workspace.items[0].file && i < workspace.count; i++) {
+        const char *name = workspace.items[i].name, *owner = NULL;
+        for (size_t k = 0; k < file_owners.count && !owner; k++)
+            if (strcmp(file_owners.items[k].file, workspace.items[i].file) == 0) owner = file_owners.items[k].id;
+        if (!owner || strcmp(owner, id) != 0 || find_global(&resets, name)) continue;
+        Global reset = { .name = copy(name) };
+        da_append(&resets, reset);
+        send_text("stderr", temp_sprintf("reset: %s (definition re-run)\n", name));
+    }
+    if (workspace.items[0].file) return;
     Globals with = {0}, without = {0};
     String_Builder log = {0};
     const char *src = temp_sprintf("%s/prefix.c", dir), *obj = temp_sprintf("%s/prefix.o", dir);
@@ -1064,7 +1184,7 @@ static void reset_globals_of(const char *id)
     for (size_t i = 0; i < with.count; i++) {
         const char *name = with.items[i].name;
         if (find_global(&without, name) || !find_global(&workspace, name) || find_global(&resets, name)) continue;
-        Global reset = { copy(name), 0, 0 };
+        Global reset = { .name = copy(name) };
         da_append(&resets, reset);
         send_text("stderr", temp_sprintf("reset: %s (definition re-run)\n", name));
     }
@@ -1303,10 +1423,7 @@ static void host_keep(const char *name)
     Answer a = host_answer(true, &payload);
     if (a == HOST_OK) {
         Kept k = { copy(name), {0} };
-        for (size_t i = 0; i < workspace.count; i++) {
-            Global g = { copy(workspace.items[i].name), workspace.items[i].addr, workspace.items[i].size };
-            da_append(&k.globals, g);
-        }
+        for (size_t i = 0; i < workspace.count; i++) da_append(&k.globals, copy_global(&workspace.items[i]));
         da_append(&kept, k);
     } else {
         send_text("stderr", temp_sprintf("note: the state after this cell could not be kept for //%%from: %s: %s\n", name,
@@ -1878,11 +1995,17 @@ int main(int argc, char **argv)
             cell_id = payload;
             continue;
         }
+        if (strcmp(tag, "count") == 0) {
+            snprintf(cell_count, sizeof cell_count, "%s", payload);
+            free(payload);
+            continue;
+        }
         // Without a cell id (classic Notebook, nbclient) the code itself identifies the cell.
-        if (strcmp(tag, "exec") == 0) run_cell(cell_id ? cell_id : payload, payload);
+        if (strcmp(tag, "exec") == 0) cells_run++, run_cell(cell_id ? cell_id : payload, payload);
         free(payload);
         free(cell_id);
         cell_id = NULL;
+        cell_count[0] = '\0';
     }
     // The bridge closed our stdin: Jupyter shuts the kernel down. The host ends when its commands end.
 #ifndef _WIN32

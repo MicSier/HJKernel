@@ -19,6 +19,7 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 |------------------|----------|-------------------------------------------------------------------------|
 | kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}`, or `{"language_info": {...}, "frames": ["display"]}` |
 | bridge -> kernel | `cell`   | optional, right before `exec`: id of the notebook cell (when the frontend sends one) |
+| bridge -> kernel | `count`  | optional, right before `exec`: Jupyter's execution count of the cell, the `3` of `In [3]` (when it has one) |
 | bridge -> kernel | `exec`   | code of the cell to run                                                  |
 | kernel -> bridge | `stdout` | output to show (any number of frames)                                   |
 | kernel -> bridge | `stderr` | output to show as stderr                                                |
@@ -68,11 +69,20 @@ definition needs `cc`, every cell builds with `cc`. How the kernel treats a cell
   definitions alone and keeps nothing (see [Test cells](#test-cells-hj_check) below; not on Windows yet).
 
 On Linux, globals keep their values from one statement cell to the next: every statement cell gets a new
-library, and the host copies each global whose name and size are unchanged from the previous library into it.
-Running a definition cell again resets the globals it defines to their initializers, and a global whose
-size changed starts again too; the kernel prints a line such as `reset: counter (definition re-run)` for
-each. A statement cell's local variables end with it, as in any C function. (On other systems globals start
-fresh in every statement cell.)
+library, and the host copies each global whose name, size and type are unchanged from the previous library
+into it. Statics in a definition's functions are carried too (`tick::calls` for `calls` in `tick()`). Running
+a definition cell again resets the globals it defines to their initializers, and a global whose size or type
+changed starts again too (say another cell swapped two fields of its struct); the kernel prints a line such
+as `reset: counter (definition re-run)` or `reset: p (type changed)` for each. A statement cell's local
+variables, statics included, end with it, as in any C function. (On other systems globals start fresh in
+every statement cell.)
+
+Types and the cells that define globals come from the debug information of each cell's library (built with
+`-g`, read by [dwarf.c](#debug-information-dwarfc-buildhj_dwarf)). Each definition is compiled under its own
+file name, `In[3]` after Jupyter's execution count when it last ran, which failed checks and compiler messages
+about earlier definitions name too: `In[3]:6  FAILED  requires n >= 0`. TinyCC 0.9.27 writes no DWARF: with it
+globals are compared by the names and sizes in the symbol table alone. Newer TinyCC writes a function's
+statics at file scope without saying whose, so two of the same name are not carried.
 
 Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
 checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
@@ -400,8 +410,8 @@ Install it with `jupyter kernelspec install ./echo --user` (where `./echo` is th
 ## Debug information: `dwarf.c`, `build/hj_dwarf`
 
 `dwarf.c` reads the DWARF debug information (versions 4 and 5) of a linked 64-bit ELF file: every global, with
-its address, size, declaring file and line, and C type, and the layout of every struct, union and enum. It is
-what the workspace will build on (roadmap phase 4). `build/hj_dwarf` prints it:
+its address, size, declaring file and line, and C type, and the layout of every struct, union and enum. The C
+kernel carries globals with it (see above). `build/hj_dwarf` prints it:
 
 ```
 $ build/hj_dwarf rg.so          # RG's definitions, built with gcc -g -shared -fPIC into rg.so from rgdefs.c
@@ -435,7 +445,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
-| [test_host.py](tests/test_host.py) | Live output, kinds of globals, crashes and rollback, `//%undo`, interrupts during the build and the run |
+| [test_host.py](tests/test_host.py) | Live output, kinds of globals, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
