@@ -76,6 +76,16 @@ def test_a_static_one_is_the_cells_own(kernel, typed):
     kernel.ok("int i = 0, square = 0;\ni++;", "other")  # the names are free: nothing above took them
 
 
+def test_a_block_may_shadow_a_global_and_minus_wshadow_says_so(kernel):
+    """Legal C, so no error; gcc's -Wshadow warns, and the cells' own globals add no warnings of their own."""
+    kernel.ok("//%cc: cc\n//%cflags: -Wall -Wshadow\n" + INCLUDES, "includes")
+    kernel.ok("double t = 1, n = 2;\nt++;", "globals")
+    cell = kernel.ok('double xs[2] = { 1, 2 };\n{ double t = 0; printf("%g %g\\n", t, xs[1]); }', "shadow")
+    assert cell.stdout == "0 2\n"
+    assert "warning: declaration of \u2018t\u2019 shadows a global declaration" in cell.stderr.replace("'", "\u2018", 1).replace("'", "\u2019", 1)
+    assert "defined but not used" not in cell.stderr and "hj__" not in cell.stderr
+
+
 def test_a_const_object_stays_local(kernel):
     kernel.ok(INCLUDES, "includes")
     kernel.ok('const int limit = 3;\nprintf("%d\\n", limit);', "limit")

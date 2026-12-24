@@ -90,10 +90,12 @@ def test_testing_example_reproduces_its_outputs(bench, compiler):
 
 @pytest.mark.linux
 def test_state_example_reproduces_its_outputs(bench, compiler):
-    """state.ipynb: globals carried between cells, which only Linux does. Its //%whos cell is left out: types
-    depend on the compiler, and the table shows a heap address."""
+    """state.ipynb: globals carried between cells, which only Linux does. Its //%whos cell is left out (types
+    depend on the compiler, and the table shows a heap address), and so is its section on warnings, whose
+    wording changes between gcc versions (test_cell_globals.py checks the warning)."""
     nb = nbformat.read(os.path.join(HERE, "..", "examples", "state.ipynb"), as_version=4)
     nb.cells = [c for c in nb.cells if c.source != "//%whos"]
+    nb.cells = nb.cells[:next(i for i, c in enumerate(nb.cells) if c.source.startswith("## Warnings"))]
     r, _ = bench(nb, "-n", "1", compiler=compiler)
     assert r.returncode == 0, r.stdout + r.stderr
 

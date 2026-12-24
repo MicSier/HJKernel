@@ -402,8 +402,8 @@ static bool write_source(const char *path, const char *id, const char *code, con
     if (function) append_cell_globals(sb, id);
     if (function && cell_decls) {
         sb_append_cstr(sb, cell_decls);
-        sb_append_cstr(sb, "static void hj__set(void *to, const void *from, unsigned long n)\n"
-                           "{ char *t = to; const char *f = from; while (n--) *t++ = *f++; }\n");
+        sb_append_cstr(sb, "static void hj__set(void *hj__to, const void *hj__from, unsigned long hj__n)\n" // names no global has
+                           "{ char *hj__t = hj__to; const char *hj__f = hj__from; while (hj__n--) *hj__t++ = *hj__f++; }\n");
     }
     if (function) sb_appendf(sb, "int %s(void) {\n#line 1 \"cell\"\n%s\n;return 0;\n}\n", function, code);
     else if (!placed) sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
@@ -2168,11 +2168,13 @@ static void append_tokens(String_Builder *sb, const char *c, const Token *t, siz
 
 // A statement cell's declarations at its top level become globals, which later cells see and which keep their
 // values: "int a = f(), b;" leaves "a = f();" in the cell (an array or a braced initializer is copied from a
-// compound literal by hj__set), so that each run assigns the initializer again, and adds "static int a = {0}; static int b = {0};" at file scope (decls,
-// with #line file). A name that another cell's global has fails to compile there: two cells cannot both declare
-// it. Declarations that cannot move stay local: static, extern or typedef ones, const objects, struct
-// definitions, function pointers and other declarators with parentheses, and unsized arrays. Returns the code
-// to build, with decls NULL when nothing moved; names gets the names moved, a line each.
+// compound literal by hj__set), so that each run assigns the initializer again, and adds "static int a = {0};"
+// and "static int b = {0};" at file scope (decls, with #line file), after the enums, types and preprocessor
+// lines before them. A name that another cell's global has fails to compile there: two cells cannot both
+// declare it. A block's declarations may shadow a global, as in C. Declarations that cannot move stay local:
+// static, extern or typedef ones, const objects, struct definitions with declarators, function pointers and
+// other declarators with parentheses, and unsized arrays. Returns the code to build, with decls NULL when
+// nothing moved; names gets the names moved, a line each.
 static char *globalize(const char *code, const char *file, char **decls, String_Builder *names)
 {
     static const char *const stay[] = { "static", "extern", "typedef", "register", "auto", "_Thread_local", "thread_local",
@@ -2304,7 +2306,7 @@ static char *globalize(const char *code, const char *file, char **decls, String_
             append_tokens(&globals, code, t, a, type_end);
             sb_append_cstr(&globals, " ");
             append_tokens(&globals, code, t, d->from, d->to);
-            sb_append_cstr(&globals, " = {0};\n");
+            sb_append_cstr(&globals, " __attribute__((unused)) = {0};\n"); // -Wall: a later cell need not use it
             sb_appendf(names, "%s\n", name);
             if (!d->init) continue;
             size_t init_end = i + 1 < nd ? ds[i + 1].from - 1 : end; // the comma or the semicolon

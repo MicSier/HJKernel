@@ -81,11 +81,13 @@ A statement cell's declarations at its top level are globals too, as in MATLAB: 
 the initializers again (`a = next_id()`), and leaves `b`, which has none, as it is. A name belongs to one cell,
 as a global belongs to one definition in a C file: another cell, statement or definition, that declares `a`
 fails with `a is a global of another cell already`. Type definitions and `#define`s before a declaration go
-with it (`enum { N = 40 }; double xs[N];`), and two cells cannot define the same ones either. These stay the
-cell's own and end with it: variables inside braces (a `for` loop's `i`), `static` ones, which start again at
-each run, `const` objects, and declarations that cannot be globals, such as a variable-length array; the kernel
-then says why the cell's declarations stayed local. A test of a named statement cell runs its code with them all
-local, so its checks see them as before. A cell that crashes declares nothing.
+with it (`enum { N = 40 }; double xs[N];`), and two cells cannot define the same ones either. A declaration
+inside braces may shadow a global, as in C; with gcc or clang, `//%cflags: -Wshadow` in a definition cell warns
+about it (`//%cc: cc` switches from TinyCC, which has no such warning). These stay the cell's own and end with
+it: variables inside braces (a `for` loop's `i`), `static` ones, which start again at each run, `const` objects,
+and declarations that cannot be globals, such as a variable-length array; the kernel then says why the cell's
+declarations stayed local. A test of a named statement cell runs its code with them all local, so its checks see
+them as before. A cell that crashes declares nothing.
 
 Types and the cells that define globals come from the debug information of each cell's library (built with
 `-g`, read by [dwarf.c](#debug-information-dwarfc-buildhj_dwarf)). Each definition is compiled under its own
