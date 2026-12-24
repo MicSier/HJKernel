@@ -59,6 +59,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#  include <sys/uio.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -407,6 +410,41 @@ static void keep(char *name)
     answer("ok", "");
 }
 
+// "<r|a> <address> <size>" lines, addresses in hex: r relative to the library holding the globals, a absolute.
+// Answers a line per request, the bytes in hex, or "-" where they cannot be read: nothing here can crash on a
+// bad address, since the bytes come through the kernel (process_vm_readv) rather than a pointer.
+static void read_memory(char *payload)
+{
+    char kind, *frame = NULL;
+    size_t address, size, used = 0, capacity = 0;
+    int k;
+    for (char *p = payload; sscanf(p, " %c %zx %zu%n", &kind, &address, &size, &k) == 3; p += k) {
+        if (size > 65536) size = 65536;
+        unsigned char *bytes = malloc(size ? size : 1);
+        bool ok = bytes && (kind == 'a' || current);
+#ifdef __linux__
+        struct iovec local = { bytes, size }, remote = { kind == 'r' ? current + address : (char *)address, size };
+        ok = ok && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
+#else
+        ok = ok && kind == 'r';
+        if (ok) memcpy(bytes, current + address, size);
+#endif
+        if (used + 2 * size + 3 > capacity) {
+            capacity = 2 * (used + 2 * size + 3);
+            frame = realloc(frame, capacity);
+            if (!frame) exit(1);
+        }
+        if (ok) for (size_t i = 0; i < size; i++) used += (size_t)sprintf(frame + used, "%02x", bytes[i]);
+        else frame[used++] = '-';
+        frame[used++] = '\n';
+        free(bytes);
+    }
+    char header[64];
+    int h = snprintf(header, sizeof header, "ok %zu\n", used);
+    if (write(ANSWERS, header, (size_t)h) != h || (used && write(ANSWERS, frame, used) != (ssize_t)used)) exit(1);
+    free(frame);
+}
+
 static void use(char *libraries)
 {
     for (char *path = strtok(libraries, "\n"); path; path = strtok(NULL, "\n"))
@@ -434,6 +472,7 @@ int main(void)
         else if (strcmp(tag, "use") == 0) use(payload);
         else if (strcmp(tag, "test") == 0) test(payload);
         else if (strcmp(tag, "keep") == 0) keep(payload);
+        else if (strcmp(tag, "read") == 0) read_memory(payload);
         else if (strcmp(tag, "undo") == 0 && chain->count == 0) answer("error", "nothing to undo");
         else if (strcmp(tag, "undo") == 0) _exit(0); // the newest checkpoint takes over and answers
         free(payload);

@@ -85,6 +85,22 @@ globals are compared by the names and sizes in the symbol table alone. Newer Tin
 statics at file scope without saying whose, so two of the same name are not carried.
 [examples/state.ipynb](examples/state.ipynb) walks through all of this: what is carried, what starts again, and why.
 
+A cell holding only `//%whos` lists the globals of the definitions in notebook order, with each one's type, size,
+defining cell and a preview of its value, which the host reads for the kernel (through `process_vm_readv`, so a bad
+pointer cannot crash it). A global that no statement cell has loaded yet (its definition is newer than the last
+statement cell, or was run again since) shows its initial value, marked `(initial value)`. Variables declared in a
+statement cell are that cell's locals and are not listed. Previews show numbers, the first elements of an array, one level of a struct and `char` arrays as strings:
+
+```
+name           type           size  cell   value
+ball           struct Body      16  In[2]  {x = 5.5254, v = -1.772}
+grid           int [3][2]       24  In[2]  {{1, 2}, {3, 4}, {0, 0}}
+name           char [16]        16  In[2]  "ball"
+next_id::last  int               4  In[8]  3
+```
+
+Without debug information (TinyCC 0.9.27) the table has no types and shows each value's first bytes in hex.
+
 Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
 checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
 checkpoint takes over, so the globals are as they were before the cell; the error names the signal, as in
@@ -446,6 +462,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
+| [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |

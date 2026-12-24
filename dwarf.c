@@ -48,7 +48,7 @@ typedef struct {
     uint64_t address;            // in the file, as the linker placed it
     DwarfType *type;
 } DwarfGlobal;
-typedef struct {
+typedef struct Dwarf {
     DwarfGlobal *globals;
     size_t count;
     void *arena; // everything above lives here
