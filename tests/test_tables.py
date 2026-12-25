@@ -39,10 +39,10 @@ def test_tables_with_no_rows_short_rows_and_many_rows(kernel):
     [data] = items(kernel.ok('hj_table_show(hj_table_new("a\\tb"));'))
     assert data["text/plain"].splitlines() == ["a  b", "-  -"]
     [data] = items(kernel.ok('hj_table *t = hj_table_new("a\\tb\\tc");\nhj_table_add(t, "%s", "word");\n'
-                             'hj_table_add(t, "1\\t2\\t3\\t4");\nhj_table_show(t);'))
+                             'hj_table_add(t, "1\\t2\\t3\\t4");\nhj_table_show(t);', "table"))
     assert data["text/plain"].splitlines() == ["a     b  c", "----  -  -  -", "word", "1     2  3  4"]  # a 4th column, unnamed
     [data] = items(kernel.ok('hj_table *t = hj_table_new("i");\nfor (int i = 0; i < 5000; i++) hj_table_add(t, "%d", i);\n'
-                             'hj_table_show(t);'))
+                             'hj_table_show(t);', "table"))  # the same cell, edited
     assert len(data["text/plain"].splitlines()) == 5002 and data["text/plain"].endswith("\n4999") and data["text/plain"].startswith("   i\n----\n   0\n")
 
 

@@ -350,22 +350,23 @@ def test_vegalite_renders(drawn, name):
 @pytest.mark.posix
 def test_interactive_figures_carry_vegalite(kernel):
     kernel.ok("#include <hj_plot.h>\n#include <math.h>", "plot")
+    # One cell, edited and run again: its globals are its own.
     figure = 'hj_axes *a = hj_axes_new(); hj_fplot(a, sin, 0, 3, "sin x"); hj_show(a);'
 
     def kinds(cell):
         return [sorted(m["content"]["data"]) for m in cell.messages if m["msg_type"] == "display_data"]
 
-    assert kinds(kernel.ok(figure)) == [["image/svg+xml"]]
+    assert kinds(kernel.ok(figure, "figure")) == [["image/svg+xml"]]
     both = [["application/vnd.vegalite.v5+json", "image/svg+xml"]]
-    assert kinds(kernel.ok("//%plot: interactive\n" + figure)) == both
-    assert kinds(kernel.ok(figure.replace("hj_show(a);", "hj_interactive(a); hj_show(a);"))) == both
+    assert kinds(kernel.ok("//%plot: interactive\n" + figure, "figure")) == both
+    assert kinds(kernel.ok(figure.replace("hj_show(a);", "hj_interactive(a); hj_show(a);"), "figure")) == both
     grid = 'hj_figure *f = hj_figure_new(1, 2); hj_fplot(hj_figure_axes(f, 0, 1), sin, 0, 3, NULL); hj_figure_show(f);'
     cell = kernel.ok("//%plot: interactive\n" + grid)
     assert kinds(cell) == both
     spec = [m["content"]["data"] for m in cell.messages if m["msg_type"] == "display_data"][0]["application/vnd.vegalite.v5+json"]
     assert [len(row["hconcat"]) for row in spec["vconcat"]] == [2]
-    assert kinds(kernel.ok(figure)) == [["image/svg+xml"]]  # the next cell is not interactive
-    failed = kernel.fails("//%plot: zoomable\n" + figure)
+    assert kinds(kernel.ok(figure, "figure")) == [["image/svg+xml"]]  # the next cell is not interactive
+    failed = kernel.fails("//%plot: zoomable\n" + figure, "figure")
     assert "//%plot: zoomable: the only option is interactive" in failed.evalue
 
 

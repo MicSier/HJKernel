@@ -73,9 +73,21 @@ library, and the host copies each global whose name, size and type are unchanged
 into it. Statics in a definition's functions are carried too (`tick::calls` for `calls` in `tick()`). Running
 a definition cell again resets the globals it defines to their initializers, and a global whose size or type
 changed starts again too (say another cell swapped two fields of its struct); the kernel prints a line such
-as `reset: counter (definition re-run)` or `reset: p (type changed)` for each. A statement cell's local
-variables, statics included, end with it, as in any C function. (On other systems globals start fresh in
-every statement cell.)
+as `reset: counter (definition re-run)` or `reset: p (type changed)` for each. (On other systems globals start
+fresh in every statement cell.)
+
+A statement cell's declarations at its top level are globals too, as in MATLAB: after a cell with
+`int a = next_id(), b;`, later cells use `a` and `b`, which keep their values. Running the cell again assigns
+the initializers again (`a = next_id()`), and leaves `b`, which has none, as it is. A name belongs to one cell,
+as a global belongs to one definition in a C file: another cell, statement or definition, that declares `a`
+fails with `a is a global of another cell already`. Type definitions and `#define`s before a declaration go
+with it (`enum { N = 40 }; double xs[N];`), and two cells cannot define the same ones either. A declaration
+inside braces may shadow a global, as in C; with gcc or clang, `//%cflags: -Wshadow` in a definition cell warns
+about it (`//%cc: cc` switches from TinyCC, which has no such warning). These stay the cell's own and end with
+it: variables inside braces (a `for` loop's `i`), `static` ones, which start again at each run, `const` objects,
+and declarations that cannot be globals, such as a variable-length array; the kernel then says why the cell's
+declarations stayed local. A test of a named statement cell runs its code with them all local, so its checks see
+them as before. A cell that crashes declares nothing.
 
 Types and the cells that define globals come from the debug information of each cell's library (built with
 `-g`, read by [dwarf.c](#debug-information-dwarfc-buildhj_dwarf)). Each definition is compiled under its own
@@ -88,8 +100,8 @@ statics at file scope without saying whose, so two of the same name are not carr
 A cell holding only `//%whos` lists the globals of the definitions in notebook order, with each one's type, size,
 defining cell and a preview of its value, which the host reads for the kernel (through `process_vm_readv`, so a bad
 pointer cannot crash it). A global that no statement cell has loaded yet (its definition is newer than the last
-statement cell, or was run again since) shows its initial value, marked `(initial value)`. Variables declared in a
-statement cell are that cell's locals and are not listed. Previews show numbers, the first elements of an array, one level of a struct and `char` arrays as strings:
+statement cell, or was run again since) shows its initial value, marked `(initial value)`. Previews show numbers,
+the first elements of an array, one level of a struct and `char` arrays as strings:
 
 ```
 name           type           size  cell   value
@@ -462,6 +474,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
+| [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a crash, `//%whos`, tests of a named cell |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |

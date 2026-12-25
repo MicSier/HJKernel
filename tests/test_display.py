@@ -209,7 +209,7 @@ def test_a_png_that_cannot_be_encoded_is_reported(kernel):
 @pytest.mark.posix
 def test_an_area_redraws_in_place(kernel):
     kernel.ok(HJ, "hj")
-    cell = kernel.ok(AREA + 'hj_text("below the area");')
+    cell = kernel.ok(AREA + 'hj_text("below the area");', "area")
     update = "update_display_data"
     assert outputs(cell) == [item({"image/svg+xml": "<svg>1</svg>"}), (update, {"image/svg+xml": "<svg>2</svg>"}),
                              (update, {"image/svg+xml": "<svg>3</svg>"}),
@@ -217,7 +217,7 @@ def test_an_area_redraws_in_place(kernel):
                              item({"text/plain": "below the area"})]
     ids = display_ids(cell)
     assert ids[0] and ids[:4] == [ids[0]] * 4 and ids[4] is None
-    again = display_ids(kernel.ok(AREA))
+    again = display_ids(kernel.ok(AREA, "area"))  # the same cell, run again
     assert again == [again[0]] * 4 and again[0] != ids[0]  # a new area each run
 
 
