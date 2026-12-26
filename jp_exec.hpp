@@ -1,6 +1,7 @@
 #ifndef EXEC_HPP
 #define EXEC_HPP
 
+#include <functional>
 #include <set>
 
 #include "jupyter_protocol.hpp"
@@ -85,11 +86,26 @@ void send_execute_reply(zmq::socket_t& shell, const Message& req, const std::str
     reply(shell, req, "execute_reply", content, key);
 }
 
+// Whether the cells sent after this one must not run if it fails; so unless the request says no.
+bool stops_on_error(const Message& req) {
+    const JsonValue& stop = req.content["stop_on_error"];
+    return stop.type != JsonValue::Bool || stop.b;
+}
+
+// The answer to a cell that does not run because one before it failed or was interrupted.
+void send_aborted_reply(zmq::socket_t& shell, const Message& req, const std::string& key) {
+    JsonValue content = json_object();
+    content.o["status"] = json_string("aborted");
+    reply(shell, req, "execute_reply", content, key);
+}
+
 // Sends the cell to the kernel process and forwards its output frames to IOPub
 // until the kernel answers "ok" or "error". Returns false if the kernel died.
 // A silent cell publishes nothing but busy and idle, as Jupyter's protocol asks.
+// abort_waiting is called when the cell has failed, before anyone hears of it: every request that is there by
+// then was sent without knowing about the failure.
 bool handle_execute_request(zmq::socket_t& shell, zmq::socket_t& iopub, KernelProcess& kernel,
-    const Message& req, size_t& execution_count, const std::string& key)
+    const Message& req, size_t& execution_count, const std::string& key, const std::function<void()>& abort_waiting)
 {
     bool silent = req.content["silent"].b, counted = !silent && req.content["store_history"].b;
     if (counted)
@@ -120,6 +136,7 @@ bool handle_execute_request(zmq::socket_t& shell, zmq::socket_t& iopub, KernelPr
     }
     if (!alive) error = "The kernel process died.";
 
+    if (!error.empty() && stops_on_error(req)) abort_waiting();
     if (!error.empty() && !silent) publish(iopub, req, "error", error_content(error), key);
     send_execute_reply(shell, req, error, execution_count, key);
     return alive;

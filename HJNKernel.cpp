@@ -9,6 +9,8 @@
 #include "jp_history.hpp"
 #include "jp_complete.hpp"
 #include "kernel_process.hpp"
+#include <atomic>
+#include <deque>
 #include <thread>
 
 // Exit without running destructors: the other threads may still be using their sockets.
@@ -16,6 +18,10 @@
     std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let ZeroMQ deliver the last messages
     std::_Exit(code);
 }
+
+// An interrupt came. If it hits a running cell, that cell fails. If it comes between two cells of "Run All", nothing
+// fails, and only this tells the main loop that the waiting cells must not run.
+std::atomic<bool> interrupted{ false };
 
 // The control channel has its own thread so that interrupts work while a cell is running.
 void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& language_info, const std::string& key) {
@@ -28,6 +34,7 @@ void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValu
         content.o["status"] = json_string("ok");
 
         if (msg_type == "interrupt_request") {
+            interrupted = true;
             kernel.interrupt();
             reply(control, req, "interrupt_reply", content, key);
         }
@@ -99,9 +106,33 @@ int main(int argc, char* argv[]) {
     size_t exec_counter = 0;
     bool alive = true;
 
+    // JupyterLab's "Run All" sends all cells at once. When one fails or is interrupted, those behind it are answered
+    // with "aborted" instead of running.
+    struct Waiting { Message req; bool abort; };
+    std::deque<Waiting> waiting;
+    auto arrives = [&](int ms) { // waits up to ms for requests and takes all that are there
+        zmq::pollitem_t item = { shell.handle(), 0, ZMQ_POLLIN, 0 };
+        while (zmq::poll(&item, 1, std::chrono::milliseconds(ms)) > 0) {
+            Message req;
+            if (recv_message(shell, req)) waiting.push_back({ req, false });
+            ms = 0;
+        }
+    };
+    auto abort_waiting = [&] {
+        arrives(0);
+        for (Waiting& w : waiting) w.abort = true;
+        interrupted = false;
+    };
+
     while (alive) {
-        Message req;
-        if (!recv_message(shell, req)) continue;
+        if (waiting.empty()) {
+            arrives(100);
+            if (waiting.empty()) { interrupted = false; continue; } // an interrupt with nothing to do
+        }
+        if (interrupted) abort_waiting();
+        const Waiting next = waiting.front();
+        waiting.pop_front();
+        const Message& req = next.req;
 
         std::string msg_type = req.header["msg_type"].s;
         send_status(iopub, req, "busy", key);
@@ -131,7 +162,8 @@ int main(int argc, char* argv[]) {
             handle_is_complete_request(shell, req, key);
         }
         else if (msg_type == "execute_request") {
-            alive = handle_execute_request(shell, iopub, kernel, req, exec_counter, key);
+            if (next.abort && stops_on_error(req)) send_aborted_reply(shell, req, key);
+            else alive = handle_execute_request(shell, iopub, kernel, req, exec_counter, key, abort_waiting);
         }
         else {
             std::cerr << "Unhandled message type " << msg_type << std::endl;

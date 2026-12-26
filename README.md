@@ -44,6 +44,11 @@ Interrupting: on Linux/macOS the process group of HJNKernel (which Jupyter start
 `SIGINT`. HJNKernel ignores it and the kernel decides: the C kernel survives and only the running
 program dies; a kernel that does nothing simply exits and is restarted. On Windows the kernel and
 everything it started are terminated, and Jupyter restarts the kernel.
+
+"Run All" in JupyterLab sends all cells at once. When a cell fails or is interrupted, HJNKernel answers the cells
+that wait behind it with `aborted`, and they do not run (unless the request says `"stop_on_error": false`). The
+same happens when the interrupt comes between two of these cells.
+
 On Windows, write stdout in binary mode (text mode turns `\n` into `\r\n` and breaks frame lengths).
 
 [tests/echo_kernel.py](tests/echo_kernel.py) is a complete kernel in about 30 lines.
@@ -476,7 +481,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a crash, `//%whos`, tests of a named cell |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
-| [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run |
+| [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
 | [test_resources.py](tests/test_resources.py) | Processes, open files and scratch files after 300 cells and after shutdown |
 | [test_random.py](tests/test_random.py) | Random sequences of define, increment, crash, `exit()`, interrupt and undo, checked against a model |
