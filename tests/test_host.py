@@ -245,6 +245,35 @@ def test_host_with_threads_runs_cells_without_checkpoints(kernel):
     assert count(kernel) == "1\n"
 
 
+def test_cells_behind_a_failed_one_do_not_run(kernel):
+    """JupyterLab's "Run All" sends all cells at once."""
+    counter(kernel)
+    cells = [kernel.execute(code) for code in (COUNT, "abort();", COUNT, COUNT)]
+    assert [kernel.finish(cell).status for cell in cells] == ["ok", "error", "aborted", "aborted"]
+    assert count(kernel) == "2\n"  # a cell sent after the failure runs
+
+
+def test_cells_behind_an_interrupted_one_do_not_run(kernel):
+    counter(kernel)
+    cells = [kernel.execute(code) for code in ('puts("looping"); while (1) {}', COUNT, COUNT)]
+    kernel.wait_for(cells[0], "looping\n")
+    kernel.interrupt_request()
+    assert [kernel.finish(cell).status for cell in cells] == ["error", "aborted", "aborted"]
+    assert count(kernel) == "1\n"
+
+
+def test_interrupt_between_the_cells_of_run_all(kernel):
+    """Most of the time passes between these cells, which are short: wherever the interrupt hits, the rest must not run."""
+    counter(kernel)
+    cells = [kernel.execute(COUNT) for _ in range(200)]
+    status = [kernel.finish(cell).status for cell in cells[:4]]
+    kernel.interrupt_request()
+    status += [kernel.finish(cell).status for cell in cells[4:]]
+    assert status[-1] == "aborted"
+    ran = status.index("aborted")
+    assert set(status[ran:]) == {"aborted"} and status[:ran].count("error") <= 1
+
+
 @pytest.mark.parametrize("how", ["signal", "message"])
 def test_interrupt_ends_only_the_running_cell(kernel, how):
     counter(kernel)
