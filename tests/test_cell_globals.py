@@ -3,6 +3,8 @@ running the cell again assigns their initializers again. A name belongs to one c
 definition. Each test runs once with tcc and once with cc."""
 import pytest
 
+from conftest import need
+
 pytestmark = pytest.mark.linux
 
 INCLUDES = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>"
@@ -125,6 +127,18 @@ def test_a_cell_that_crashes_takes_its_declarations_back(kernel):
     assert "SIGSEGV" in kernel.fails("int a = 1;\nint *p = 0; *p = 1;", "crash").evalue
     kernel.ok("int a = 2;\na++;", "other")  # the crashed cell holds no name
     assert kernel.ok('printf("%d\\n", a);').stdout == "3\n"
+
+
+@pytest.mark.parametrize("cc, flags", [("cc", "-O0"), ("cc", "-O2"), ("clang", "-O0"), ("clang", "-O2")])
+def test_a_cell_that_does_not_use_them_keeps_their_values(start_c, cc, flags):
+    """Such a cell's library holds them too, or their values would end with it: clang leaves out a static variable
+    that nothing uses, and so does gcc with -O1 or more."""
+    need(cc)
+    kernel = start_c(CC=cc)
+    kernel.ok(f"//%cflags: {flags} -Wall -Werror=unused-variable\n{INCLUDES}", "includes")
+    kernel.ok("int a = 5;\na++;\ndouble xs[3];\nfor (int i = 0; i < 3; i++) xs[i] = i + 1;", "declare")
+    kernel.ok('puts("uses none of them");')
+    assert kernel.ok('printf("%d %g\\n", a, xs[2]);').stdout == "6 3\n"
 
 
 def test_whos_lists_them_with_their_cell(kernel, typed):

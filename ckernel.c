@@ -2306,7 +2306,9 @@ static char *globalize(const char *code, const char *file, char **decls, String_
             append_tokens(&globals, code, t, a, type_end);
             sb_append_cstr(&globals, " ");
             append_tokens(&globals, code, t, d->from, d->to);
-            sb_append_cstr(&globals, " __attribute__((unused)) = {0};\n"); // -Wall: a later cell need not use it
+            // used: in the library of a cell that does not use it, clang, and gcc with -O1 or more, would leave it out,
+            // and its value would be lost. It also keeps -Wall quiet there.
+            sb_append_cstr(&globals, " __attribute__((used)) = {0};\n");
             sb_appendf(names, "%s\n", name);
             if (!d->init) continue;
             size_t init_end = i + 1 < nd ? ds[i + 1].from - 1 : end; // the comma or the semicolon
