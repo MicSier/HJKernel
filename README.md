@@ -479,7 +479,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_frames.py](tests/test_frames.py) | Output on its way: more than a pipe holds, UTF-8 split between reads, invalid bytes, no final newline, stdout and stderr order |
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
-| [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a crash, `//%whos`, tests of a named cell |
+| [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
