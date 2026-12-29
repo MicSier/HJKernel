@@ -74,6 +74,25 @@ static int count_cells(struct dl_phdr_info *info, size_t size, void *counts)
     assert cell.stdout == "0 1\n", "cell libraries without a GNU_STACK program header"
 
 
+@pytest.mark.linux
+def test_constants_are_not_written_when_globals_are_carried(kernel):
+    """A constant with an address in it is made read-only after loading: in .data.rel.ro with gcc, and in .data.ro,
+    together with all other constants, with TinyCC newer than 0.9.27."""
+    kernel.ok("#include <stdio.h>", "include")
+    kernel.ok("int count;\nint *const list[1] = { &count };\nconst double table[4096] = { 1.5 };", "constants")
+    assert kernel.ok('printf("%g %d\\n", table[0], ++count);').stdout == "1.5 1\n"
+    assert kernel.ok('printf("%g %d\\n", table[0], ++count);').stdout == "1.5 2\n"
+
+
+@pytest.mark.linux
+def test_constant_addresses_are_those_of_the_new_library(kernel, typed):
+    """A constant list of addresses starts from its initializer in every library, so it follows the globals."""
+    kernel.ok("#include <stdio.h>", "include")
+    kernel.ok("int value;\nint *const list[1] = { &value };", "list")
+    for n in 1, 2:
+        assert kernel.ok(f'value = {n};\nprintf("%d\\n", *list[0]);').stdout == f"{n}\n"
+
+
 def test_cc_line_chooses_the_compiler_for_the_session(tcc_kernel):
     tcc_kernel.ok("//%cc: cc")
     assert built_with(tcc_kernel) == "cc"

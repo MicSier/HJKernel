@@ -1158,10 +1158,21 @@ static void type_words(const DwarfType *t, String_Builder *sb, int depth)
     }
 }
 
-// Whether the address is in a section of the library that stays writable: not constants, and not .data.rel.ro,
-// which is made read-only after loading.
+// Whether the address is in the part of the library that the loader makes read-only once the addresses in it are
+// filled in: constants with addresses, in .data.rel.ro with gcc and clang. TinyCC newer than 0.9.27 puts all
+// constants there, in .data.ro, when one of them has an address in it.
+static bool read_only_after_loading(const String_Builder *file, const Elf64_Ehdr *eh, uint64_t address)
+{
+    Elf64_Phdr ph;
+    for (size_t i = 0; i < eh->e_phnum && copy_out(file, eh->e_phoff + i * sizeof ph, &ph, sizeof ph); i++)
+        if (ph.p_type == PT_GNU_RELRO && address >= ph.p_vaddr && address < ph.p_vaddr + ph.p_memsz) return true;
+    return false;
+}
+
+// Whether the address is in a section of the library that stays writable: not constants, wherever they are.
 static bool writable_at(const String_Builder *file, const Elf64_Ehdr *eh, const Elf64_Shdr *section_names, uint64_t address)
 {
+    if (read_only_after_loading(file, eh, address)) return false;
     Elf64_Shdr sh;
     for (size_t i = 0; i < eh->e_shnum && copy_out(file, eh->e_shoff + i * sizeof sh, &sh, sizeof sh); i++)
         if ((sh.sh_flags & SHF_ALLOC) && address >= sh.sh_addr && address < sh.sh_addr + sh.sh_size)
@@ -1215,8 +1226,8 @@ static void read_globals(const char *path, Globals *out)
             if (sym.st_shndx != SHN_COMMON) {
                 if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= eh.e_shnum
                     || !copy_out(&file, eh.e_shoff + sym.st_shndx * sizeof sh, &section, sizeof sh)) continue;
-                if (!(section.sh_flags & SHF_WRITE) || strncmp(file.items + section_names.sh_offset + section.sh_name, ".data.rel.ro", 12) == 0)
-                    continue;
+                if (!(section.sh_flags & SHF_WRITE) || strncmp(file.items + section_names.sh_offset + section.sh_name, ".data.rel.ro", 12) == 0
+                    || (eh.e_type == ET_DYN && read_only_after_loading(&file, &eh, sym.st_value))) continue;
             }
             Global g = { .name = copy(name), .addr = sym.st_value, .size = sym.st_size };
             da_append(out, g);
