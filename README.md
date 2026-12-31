@@ -22,6 +22,8 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 | bridge -> kernel | `count`  | optional, right before `exec`: Jupyter's execution count of the cell, the `3` of `In [3]` (when it has one) |
 | bridge -> kernel | `inspect`, `complete` | Shift+Tab and Tab between cells, only to a kernel whose `info` lists them in `frames`: `<cursor_pos>\n<code>`, the position in Unicode code points as Jupyter counts it |
 | kernel -> bridge | `inspect` | the answer: a MIME bundle as JSON (`{"text/plain": "..."}`), or empty for nothing found |
+| bridge -> kernel | `variables` | for JupyterLab's Variables panel, between cells, when `info` lists it: `0` for the globals, or the number of a variable to open |
+| kernel -> bridge | `variables` | the answer: a JSON array of `{"name", "type", "value", "variablesReference"}`, the last a variable's number when there is something inside it, else 0 |
 | kernel -> bridge | `complete` | the answer: `<start> <end>\n` (code points: the text the matches replace) and a match a line |
 | bridge -> kernel | `exec`   | code of the cell to run                                                  |
 | kernel -> bridge | `stdout` | output to show (any number of frames)                                   |
@@ -138,6 +140,20 @@ Between cells, Shift+Tab on a name shows what it is, and Tab completes the word 
   it offers the members of that global's struct, which needs debug information.
 
 While a cell runs, the kernel is busy, and both wait until it ends.
+
+### JupyterLab's Variables panel
+
+Turn on the debugger with the bug icon in the notebook's toolbar, and open the Variables panel behind the bug icon
+in the right sidebar. It lists what `//%whos` lists, and follows each cell that ends. Rows open: a struct's members,
+an array's elements (by the hundred when there are more), and what a pointer points at, so a linked list opens
+node by node. A pointer to memory that cannot be read says so, and crashes nothing. A pointer to the first of many
+elements shows only that one, since C does not say how many there are.
+
+Only the variables are there: no breakpoints and no stepping, so clicking in the margin sets none, and
+the panel's other sections are empty. JupyterLab's tree shows the type of a value it does not know from Python, so
+numbers read `double = 1.5` there. The icon comes from `"metadata": {"debugger": true}` in `kernel.json`, which
+`./nob install` writes: run it again after an update from a version without the panel. With TinyCC 0.9.27, which
+writes no debug information, rows show bytes and do not open.
 
 Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
 checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
@@ -520,6 +536,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
 | [test_inspect.py](tests/test_inspect.py) | Shift+Tab and Tab: a global's type, cell and value (or bytes, or initial value), a function's declaration, types, a macro, the link to the defining cell, nothing found, names by prefix, struct members, hj.h names, positions in code points, a kernel without the frames |
+| [test_variables.py](tests/test_variables.py) | The Variables panel's requests: the globals, structs, arrays, long arrays, pointers, a list, bit-fields, bad pointers, initial values, numbers from before a cell, waiting for a cell, the requests JupyterLab starts with, a host process that is gone |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |

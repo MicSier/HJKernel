@@ -1011,8 +1011,13 @@ static Global *find_global(Globals *globals, const char *name)
     return NULL;
 }
 
+// What the Variables panel may still expand points into the globals' types: gone with them (see variables()).
+static size_t shown_count, shown_before; // rows that can expand, and how many there were in earlier listings
+static void forget_shown(void) { shown_before += shown_count, shown_count = 0; }
+
 static void clear_globals(Globals *globals)
 {
+    forget_shown();
     for (size_t i = 0; i < globals->count; i++) {
         free(globals->items[i].name);
         free(globals->items[i].type);
@@ -1832,6 +1837,12 @@ static void base_value(const DwarfType *t, const unsigned char *b, String_Builde
     }
 }
 
+static void bits_value(const DwarfMember *m, const unsigned char *b, size_t n, String_Builder *sb)
+{
+    uint64_t bits = little_endian(b, n) >> m->bit_offset;
+    sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
+}
+
 // A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
 // struct, a char array as a string. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
 static void preview(const DwarfType *t, const unsigned char *b, size_t n, String_Builder *sb, int depth)
@@ -1898,8 +1909,7 @@ static void preview(const DwarfType *t, const unsigned char *b, size_t n, String
             if (at >= n) {
                 sb_append_cstr(sb, "...");
             } else if (m->bit_size) {
-                uint64_t bits = little_endian(b + at, n - at) >> m->bit_offset;
-                sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
+                bits_value(m, b + at, n - at, sb);
             } else {
                 preview(m->type, b + at, n - at, sb, depth + 1);
             }
@@ -1990,19 +2000,33 @@ static Globals *known_globals(void)
     return &workspace; // the definitions do not build: those loaded last
 }
 
+// The workspace's global that g of list is, as the next library would take it over, or NULL: g has its initial value.
+static Global *held_global(const Globals *list, const Global *g)
+{
+    Global *old = host_ready() && workspace.count > 0 ? find_global(&workspace, g->name) : NULL;
+    if (old && list != &workspace && (find_global(&resets, g->name) || old->size != g->size || g->twice
+                                      || (old->type && g->type && strcmp(old->type, g->type) != 0))) return NULL;
+    return old;
+}
+
+// The bytes of a line of the host's answer to "read".
+static void from_hex(const char *hex, String_Builder *bytes)
+{
+    bytes->count = 0;
+    for (unsigned byte; sscanf(hex, "%2x", &byte) == 1; hex += 2) da_append(bytes, (char)byte);
+}
+
 // The value of each global in list as a preview, in values (malloc'd, parallel to list): from the host when the
 // workspace holds the global as the next library would take it over, else its initial value, marked so.
 static bool previews(Globals *list, char ***values, String_Builder *error)
 {
-    bool live = host_ready() && workspace.count > 0, ok = true;
+    bool ok = true;
     Global **held = calloc(list->count, sizeof *held);
     char **lines = calloc(list->count, sizeof *lines);
     String_Builder request = {0}, answer = {0}, value = {0}, bytes = {0};
     for (size_t i = 0; i < list->count; i++) {
-        Global *g = &list->items[i], *old = live ? find_global(&workspace, g->name) : NULL;
-        if (old && list != &workspace && (find_global(&resets, g->name) || old->size != g->size || g->twice
-                                          || (old->type && g->type && strcmp(old->type, g->type) != 0))) old = NULL;
-        if ((held[i] = old)) sb_appendf(&request, "r %zx %zu\n", old->addr, old->size < 4096 ? old->size : 4096);
+        Global *old = held[i] = held_global(list, &list->items[i]);
+        if (old) sb_appendf(&request, "r %zx %zu\n", old->addr, old->size < 4096 ? old->size : 4096);
     }
     if (request.count > 0) {
         sb_append_null(&request);
@@ -2025,11 +2049,7 @@ static bool previews(Globals *list, char ***values, String_Builder *error)
         const char *hex = lines[i];
         value.count = bytes.count = 0;
         if (held[i] && hex && *hex != '-') {
-            for (size_t b = 0; b + 1 < strlen(hex); b += 2) {
-                unsigned char byte;
-                sscanf(hex + b, "%2hhx", &byte);
-                da_append(&bytes, (char)byte);
-            }
+            from_hex(hex, &bytes);
             preview(g->dtype, (const unsigned char *)bytes.items, bytes.count, &value, 0);
         } else if (held[i]) {
             sb_append_cstr(&value, "(cannot be read)");
@@ -2787,6 +2807,216 @@ static void inspect(const char *payload)
     sb_free(error);
 }
 
+// ---- JupyterLab's Variables panel: the globals, and what is inside one when its row is opened ----
+
+// A row: a value of a type somewhere, or some elements of an array.
+typedef struct {
+    char *name;
+    DwarfType type;      // a copy, so that a row of int [3][2] can be an int [2]; kind DW_VOID: not known
+    const DwarfMember *bits; // the bit-field it is, or NULL
+    char where;          // 'r', 'a': address in the host, as its "read" takes it; 'i': initial bytes, not loaded yet
+    uint64_t address;
+    const char *initial; // for 'i': its bytes, initial_size of them
+    size_t initial_size;
+    long long first, count; // of an array: only these elements, when count > 0
+} Row;
+typedef struct { Row *items; size_t count, capacity; } Rows;
+static Rows shown = {0}; // the rows listed that can open: variable k is shown.items[k - 1 - shown_before]
+
+static Row row_of(const DwarfType *type)
+{
+    Row r = {0};
+    r.type.kind = DW_VOID;
+    if (type) r.type = *type;
+    return r;
+}
+
+static void add_row(Rows *rows, Row r, const char *name)
+{
+    r.name = copy(name);
+    da_append(rows, r);
+}
+
+static Row row_inside(const Row *r, const DwarfType *type, size_t offset)
+{
+    Row in = row_of(type);
+    in.where = r->where;
+    in.address = r->address + offset;
+    in.initial_size = offset < r->initial_size ? r->initial_size - offset : 0;
+    in.initial = in.initial_size ? r->initial + offset : NULL;
+    return in;
+}
+
+// What an element of an array type is: int [3][2] has rows of int [2].
+static DwarfType element_of(const DwarfType *t)
+{
+    DwarfType e = t->dims > 1 ? *t : t->target ? *t->target : (DwarfType){ .kind = DW_VOID };
+    if (t->dims > 1) e.counts++, e.dims--, e.size = dwarf_size(t) / (size_t)t->counts[0];
+    return e;
+}
+
+static bool opens(const Row *r, const String_Builder *bytes)
+{
+    const DwarfType *t = bare(&r->type);
+    if (!t) return false;
+    if (t->kind == DW_STRUCT || t->kind == DW_UNION) return t->member_count > 0;
+    if (t->kind == DW_ARRAY && t->dims > 0 && t->counts[0] > 0) {
+        DwarfType e = element_of(t);
+        return dwarf_size(&e) > 0;
+    }
+    if (t->kind != DW_POINTER || r->where == 'i' || r->bits) return false; // initial pointers are not relocated
+    const DwarfType *to = bare(t->target);
+    return to && to->kind != DW_VOID && to->kind != DW_FUNCTION && dwarf_size(to) > 0
+        && bytes->count == 8 && little_endian((const unsigned char *)bytes->items, 8) != 0;
+}
+
+// Asks the host for the bytes of each row it holds: a line each in lines, pointing into answer. False: it ended.
+static bool read_rows(const Rows *rows, String_Builder *answer, char **lines)
+{
+    String_Builder request = {0};
+    for (size_t i = 0; i < rows->count; i++) {
+        const Row *r = &rows->items[i];
+        size_t size = r->bits ? dwarf_size(r->bits->type) : r->type.kind == DW_VOID ? r->initial_size : dwarf_size(&r->type);
+        if (r->where != 'i' && !r->count)
+            sb_appendf(&request, "%c %zx %zu\n", r->where, (size_t)r->address, size < 4096 ? size : 4096);
+    }
+    if (request.count == 0) return true;
+    sb_append_null(&request);
+    send_command("read", request.items);
+    sb_free(request);
+    Answer a = host_answer(true, answer);
+    if (a != HOST_OK && a != HOST_ERROR) forget_workspace();
+    if (a != HOST_OK) return false;
+    char *p = answer->items;
+    for (size_t i = 0; i < rows->count && p && *p; i++) {
+        if (rows->items[i].where == 'i' || rows->items[i].count) continue;
+        lines[i] = p;
+        p = strchr(p, '\n');
+        if (p) *p++ = '\0';
+    }
+    return true;
+}
+
+// The rows inside an open row: a struct's members, an array's elements (by the hundred when there are more), what
+// a pointer points at (a struct's members at once).
+static void rows_inside(Row r, Rows *out)
+{
+    const DwarfType *t = bare(&r.type);
+    if (t && t->kind == DW_POINTER) {
+        Rows pointer = { &r, 1, 1 };
+        String_Builder answer = {0}, bytes = {0};
+        char *line = NULL;
+        bool ok = read_rows(&pointer, &answer, &line) && line;
+        if (ok) from_hex(line, &bytes);
+        uint64_t address = bytes.count == 8 ? little_endian((const unsigned char *)bytes.items, 8) : 0;
+        sb_free(answer);
+        sb_free(bytes);
+        if (!address) return;
+        const DwarfType *to = bare(t->target);
+        Row target = row_of(t->target);
+        target.where = 'a', target.address = address;
+        if (to->kind != DW_STRUCT && to->kind != DW_UNION) {
+            add_row(out, target, "*");
+            return;
+        }
+        r = target;
+        t = to;
+    }
+    if (t && (t->kind == DW_STRUCT || t->kind == DW_UNION)) {
+        for (size_t i = 0; i < t->member_count; i++) {
+            const DwarfMember *m = &t->members[i];
+            Row in = row_inside(&r, m->type, m->offset > 0 ? (size_t)m->offset : 0);
+            if (m->bit_size) in.bits = m;
+            add_row(out, in, m->name ? m->name : "(unnamed)");
+        }
+    } else if (t && t->kind == DW_ARRAY) {
+        DwarfType e = element_of(t);
+        long long first = r.count ? r.first : 0, count = r.count ? r.count : t->counts[0], step = 100;
+        if (count > step) {
+            while ((count + step - 1) / step > 100) step *= 100;
+            for (long long i = first; i < first + count; i += step) {
+                Row some = r;
+                some.first = i, some.count = first + count - i < step ? first + count - i : step;
+                add_row(out, some, temp_sprintf("[%lld..%lld]", i, i + some.count - 1));
+            }
+            return;
+        }
+        for (long long i = first; i < first + count; i++)
+            add_row(out, row_inside(&r, &e, (size_t)i * dwarf_size(&e)), temp_sprintf("[%lld]", i));
+    }
+}
+
+// Answers a "variables" frame with a JSON array of the debugger protocol's variables: for "0" the globals in
+// notebook order, else what is inside the variable of that number (nothing, once a cell has run since it was
+// listed). A name's value is a preview, as in //%whos; variablesReference is its number when it opens, else 0.
+static void variables(const char *payload)
+{
+    size_t number = (size_t)strtoull(payload, NULL, 10);
+    Rows rows = {0};
+    if (number == 0) {
+        Globals *list = known_globals();
+        Global **order = list ? malloc(list->count * sizeof *order) : NULL;
+        for (size_t i = 0; list && i < list->count; i++) order[i] = &list->items[i];
+        if (list) qsort(order, list->count, sizeof *order, by_place);
+        for (size_t i = 0; list && i < list->count; i++) {
+            Global *g = order[i], *held = held_global(list, g);
+            Row r = row_of(g->dtype);
+            r.where = held ? 'r' : 'i';
+            r.address = held ? held->addr : 0;
+            r.initial = g->initial;
+            r.initial_size = held ? g->size : g->initial_size; // without a type, how much to read
+            add_row(&rows, r, g->name);
+        }
+        free(order);
+    } else if (number > shown_before && number <= shown_before + shown_count) {
+        rows_inside(shown.items[number - shown_before - 1], &rows);
+    }
+
+    String_Builder json = {0}, answer = {0}, value = {0}, bytes = {0};
+    char **lines = calloc(rows.count + 1, sizeof *lines), type[256];
+    bool ok = read_rows(&rows, &answer, lines);
+    sb_append_cstr(&json, "[");
+    for (size_t i = 0; ok && i < rows.count; i++) {
+        Row *r = &rows.items[i];
+        const DwarfType *t = r->type.kind == DW_VOID ? NULL : &r->type;
+        value.count = bytes.count = 0;
+        if (r->where == 'i' && r->initial) sb_append_buf(&bytes, r->initial, r->initial_size);
+        if (lines[i] && *lines[i] != '-') from_hex(lines[i], &bytes);
+        if (r->count) {} // a part of an array: only its name
+        else if (bytes.count == 0) sb_append_cstr(&value, "(cannot be read)");
+        else if (r->bits) bits_value(r->bits, (const unsigned char *)bytes.items, bytes.count, &value);
+        else preview(t, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+        if (r->where == 'i' && number == 0) sb_append_cstr(&value, "  (initial value)");
+        sb_append_null(&value);
+        if (t && !r->count) dwarf_type_name(t, type, sizeof type);
+        else type[0] = '\0';
+        size_t reference = 0;
+        if (r->count || opens(r, &bytes)) {
+            shown.count = shown_count;
+            Row kept_row = *r;
+            kept_row.name = NULL;
+            da_append(&shown, kept_row);
+            reference = shown_before + ++shown_count;
+        }
+        sb_appendf(&json, "%s{\"name\": \"", i ? ", " : "");
+        append_escaped(&json, r->name, true);
+        sb_append_cstr(&json, "\", \"type\": \"");
+        append_escaped(&json, type, true);
+        sb_append_cstr(&json, "\", \"value\": \"");
+        append_escaped(&json, value.items, true);
+        sb_appendf(&json, "\", \"variablesReference\": %zu}", reference);
+    }
+    sb_append_cstr(&json, "]");
+    send_frame("variables", json.items, json.count);
+    for (size_t i = 0; i < rows.count; i++) free(rows.items[i].name);
+    free(rows.items);
+    free(lines);
+    sb_free(json);
+    sb_free(answer);
+    sb_free(value);
+    sb_free(bytes);
+}
+
 static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
 // Tab: answers a "complete" frame with "<start> <end>\n" (code points) and the names that start with the word
@@ -3210,7 +3440,7 @@ int main(int argc, char **argv)
     send_text("info", temp_sprintf("{\"language_info\": {\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\","
                                    "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"%s], \"implementation_version\": \"%s\"}",
 #ifdef __linux__
-                                   ", \"inspect\", \"complete\"", // Shift+Tab and Tab, from the globals of the host
+                                   ", \"inspect\", \"complete\", \"variables\"", // Shift+Tab, Tab and the Variables panel, from the globals of the host
 #else
                                    "",
 #endif
@@ -3224,8 +3454,9 @@ int main(int argc, char **argv)
             continue;
         }
 #ifdef __linux__
-        if (strcmp(tag, "inspect") == 0 || strcmp(tag, "complete") == 0) {
+        if (strcmp(tag, "inspect") == 0 || strcmp(tag, "complete") == 0 || strcmp(tag, "variables") == 0) {
             if (strcmp(tag, "inspect") == 0) inspect(payload);
+            else if (strcmp(tag, "variables") == 0) variables(payload);
             else complete(payload);
             free(payload);
             continue;
@@ -3237,7 +3468,7 @@ int main(int argc, char **argv)
             continue;
         }
         // Without a cell id (classic Notebook, nbclient) the code itself identifies the cell.
-        if (strcmp(tag, "exec") == 0) cells_run++, run_cell(cell_id ? cell_id : payload, payload);
+        if (strcmp(tag, "exec") == 0) forget_shown(), cells_run++, run_cell(cell_id ? cell_id : payload, payload);
         free(payload);
         free(cell_id);
         cell_id = NULL;

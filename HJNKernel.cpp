@@ -8,6 +8,7 @@
 #include "jp_comm.hpp"
 #include "jp_history.hpp"
 #include "jp_complete.hpp"
+#include "jp_debug.hpp"
 #include "kernel_process.hpp"
 #include <atomic>
 #include <deque>
@@ -23,9 +24,30 @@
 // fails, and only this tells the main loop that the waiting cells must not run.
 std::atomic<bool> interrupted{ false };
 
+// A debug_request on its way from the control thread to the main one, which alone talks to the kernel and publishes
+// status, and back with its answer. debug: a pair of sockets that carries pointers to these.
+struct DebugRequest { Message req; JsonValue answer; };
+
+void pass(zmq::socket_t& debug, DebugRequest* d) { debug.send(zmq::buffer(&d, sizeof d), zmq::send_flags::none); }
+
+DebugRequest* take(zmq::socket_t& debug) {
+    DebugRequest* d = nullptr;
+    (void)debug.recv(zmq::buffer(&d, sizeof d), zmq::recv_flags::none);
+    return d;
+}
+
 // The control channel has its own thread so that interrupts work while a cell is running.
-void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& kernel_info, const std::string& key) {
+void serve_control(zmq::socket_t& control, zmq::socket_t& debug, KernelProcess& kernel, const JsonValue& kernel_info,
+                   const std::string& key) {
     while (true) {
+        zmq::pollitem_t items[] = { { control.handle(), 0, ZMQ_POLLIN, 0 }, { debug.handle(), 0, ZMQ_POLLIN, 0 } };
+        zmq::poll(items, 2, std::chrono::milliseconds(-1));
+        if (items[1].revents & ZMQ_POLLIN) {
+            DebugRequest* d = take(debug);
+            reply(control, d->req, "debug_reply", d->answer, key);
+            delete d;
+        }
+        if (!(items[0].revents & ZMQ_POLLIN)) continue;
         Message req;
         if (!recv_message(control, req)) continue;
 
@@ -47,6 +69,9 @@ void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValu
         }
         else if (msg_type == "kernel_info_request") {
             send_kernel_info_reply(control, req, kernel_info, key);
+        }
+        else if (msg_type == "debug_request") {
+            pass(debug, new DebugRequest{ req, json_object() });
         }
     }
 }
@@ -104,7 +129,12 @@ int main(int argc, char* argv[]) {
     zmq::socket_t hb(ctx, zmq::socket_type::rep);
     hb.bind(addr("hb_port"));
 
-    std::thread(serve_control, std::ref(control), std::ref(kernel), std::cref(kernel_info), std::cref(key)).detach();
+    zmq::socket_t debug(ctx, zmq::socket_type::pair), debug_control(ctx, zmq::socket_type::pair);
+    debug.bind("inproc://debug");
+    debug_control.connect("inproc://debug");
+    bool debug_started = false;
+
+    std::thread(serve_control, std::ref(control), std::ref(debug_control), std::ref(kernel), std::cref(kernel_info), std::cref(key)).detach();
     std::thread(serve_heartbeat, std::ref(hb)).detach();
 
     size_t exec_counter = 0;
@@ -114,11 +144,18 @@ int main(int argc, char* argv[]) {
     // with "aborted" instead of running.
     struct Waiting { Message req; bool abort; };
     std::deque<Waiting> waiting;
-    auto arrives = [&](int ms) { // waits up to ms for requests and takes all that are there
-        zmq::pollitem_t item = { shell.handle(), 0, ZMQ_POLLIN, 0 };
-        while (zmq::poll(&item, 1, std::chrono::milliseconds(ms)) > 0) {
+    auto arrives = [&](int ms) { // waits up to ms for requests and takes all that are there; answers debug requests
+        zmq::pollitem_t items[] = { { shell.handle(), 0, ZMQ_POLLIN, 0 }, { debug.handle(), 0, ZMQ_POLLIN, 0 } };
+        while (zmq::poll(items, 2, std::chrono::milliseconds(ms)) > 0) {
             Message req;
-            if (recv_message(shell, req)) waiting.push_back({ req, false });
+            if ((items[0].revents & ZMQ_POLLIN) && recv_message(shell, req)) waiting.push_back({ req, false });
+            if (items[1].revents & ZMQ_POLLIN) {
+                DebugRequest* d = take(debug);
+                send_status(iopub, d->req, "busy", key);
+                d->answer = debug_answer(d->req, kernel, kernel_info, debug_started);
+                send_status(iopub, d->req, "idle", key);
+                pass(debug, d);
+            }
             ms = 0;
         }
     };
@@ -129,8 +166,8 @@ int main(int argc, char* argv[]) {
     };
 
     while (alive) {
+        arrives(waiting.empty() ? 100 : 0);
         if (waiting.empty()) {
-            arrives(100);
             if (waiting.empty()) { interrupted = false; continue; } // an interrupt with nothing to do
         }
         if (interrupted) abort_waiting();

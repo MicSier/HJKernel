@@ -19,15 +19,24 @@ inline bool kernel_uses(const JsonValue& kernel_info, const std::string& frame) 
     return false;
 }
 
-// Asks the kernel: "<cursor_pos>\n<code>" in a frame, and its answer in a frame of the same tag. False when the
-// kernel does not use the frame or does not answer with it.
-inline bool ask_kernel(KernelProcess& kernel, const JsonValue& kernel_info, const Message& req, const std::string& frame,
-                       std::string& answer) {
-    Message r = req; // operator[] is not const
+// Asks the kernel with a frame, and reads its answer in a frame of the same tag. False when the kernel does not use
+// the frame or ends. Output that comes before the answer belongs to no cell (the C kernel says when it finds its
+// host process gone): it goes to the log.
+inline bool ask_kernel(KernelProcess& kernel, const JsonValue& kernel_info, const std::string& frame,
+                       const std::string& question, std::string& answer) {
     std::string tag;
-    return kernel_uses(kernel_info, frame)
-        && kernel.write_frame(frame, std::to_string((long long)r.content["cursor_pos"].n) + "\n" + r.content["code"].s)
-        && kernel.read_frame(tag, answer) && tag == frame;
+    if (!kernel_uses(kernel_info, frame) || !kernel.write_frame(frame, question)) return false;
+    while (kernel.read_frame(tag, answer)) {
+        if (tag == frame) return true;
+        std::cerr << answer;
+    }
+    return false;
+}
+
+// The question of a completion or inspection: "<cursor_pos>\n<code>".
+inline std::string at_cursor(const Message& req) {
+    Message r = req; // operator[] is not const
+    return std::to_string((long long)r.content["cursor_pos"].n) + "\n" + r.content["code"].s;
 }
 
 void handle_complete_request(zmq::socket_t& shell, const Message& req, const std::string& key, KernelProcess& kernel,
@@ -36,7 +45,7 @@ void handle_complete_request(zmq::socket_t& shell, const Message& req, const std
     JsonValue content = json_object(), matches = json_array();
     double start = r.content["cursor_pos"].n, end = start;
     std::string answer; // "<start> <end>\n" and a name a line
-    if (ask_kernel(kernel, kernel_info, req, "complete", answer)) {
+    if (ask_kernel(kernel, kernel_info, "complete", at_cursor(req), answer)) {
         size_t line = answer.find('\n');
         start = std::strtod(answer.c_str(), nullptr);
         end = std::strtod(answer.c_str() + answer.find(' ') + 1, nullptr);
@@ -59,7 +68,7 @@ void handle_inspect_request(zmq::socket_t& shell, const Message& req, const std:
                             const JsonValue& kernel_info) {
     JsonValue content = json_object();
     std::string answer; // a MIME bundle, or nothing: no such name
-    bool found = ask_kernel(kernel, kernel_info, req, "inspect", answer) && !answer.empty();
+    bool found = ask_kernel(kernel, kernel_info, "inspect", at_cursor(req), answer) && !answer.empty();
     content.o["status"] = json_string("ok");
     content.o["found"] = json_bool(found);
     content.o["data"] = found ? parse_json(answer) : json_object();

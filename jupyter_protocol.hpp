@@ -144,7 +144,9 @@ void send_kernel_info_reply(zmq::socket_t& shell, const Message& req, const Json
     content.o["banner"] = json_string("HJNKernel with the " + info["language_info"]["name"].s + " kernel " + version);
     content.o["language_info"] = info["language_info"];
     content.o["help_links"] = json_array();
-    content.o["debugger"] = json_bool(false);
+    bool variables = false; // the Variables panel (jp_debug.hpp) needs the kernel's "variables" frame
+    for (const JsonValue& frame : info["frames"].a) variables |= frame.s == "variables";
+    content.o["debugger"] = json_bool(variables);
     reply(shell, req, "kernel_info_reply", content, key);
 }
 
