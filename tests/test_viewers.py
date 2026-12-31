@@ -140,7 +140,7 @@ def test_char_pointers_show_text(kernel, typed):
     assert here["hello"] == '"a \\"b\\""' and here["none"] == "NULL" and here["bad"] == "0x10"
     assert here["list"] == '{"D", "E"}' and here["edge"] == '"hi"' and here["bytes"].startswith("0x")
     assert here["freed"].startswith("0x") and here["utf"] == '"\u0142\u00f3d\u017a\\n"'  # not text, and text
-    assert rows(kernel)["hello"][0] == 'const char * = "a \\"b\\""'
+    assert rows(kernel)["hello"][0].removeprefix("const ") == 'char * = "a \\"b\\""'  # TinyCC writes no const
 
 
 VIEW = """#include <stdlib.h>
