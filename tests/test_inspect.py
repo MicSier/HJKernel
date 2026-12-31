@@ -1,6 +1,10 @@
 """Shift+Tab (inspect) and Tab (complete) between cells: the bridge forwards them to the C kernel, which answers
 from the definitions and the globals of the host (README). Kernels that do not list the frames get empty answers."""
+import re
+
 import pytest
+
+from conftest import CKERNEL
 
 pytestmark = pytest.mark.linux
 
@@ -30,8 +34,8 @@ def notebook(kernel):
 
 def test_a_global_shows_its_type_cell_and_value(notebook, typed):
     found = inspect(notebook, "ball.x", 2)  # the cursor inside the name
-    assert found["found"] and found["data"] == {
-        "text/plain": f"ball: struct Body, 16 bytes, defined in In[{notebook.cell}]\n{{x = 0.5, v = -2}}\n"}
+    text = f"ball: struct Body, 16 bytes, defined in In[{notebook.cell}], line 5\n{{x = 0.5, v = -2}}"
+    assert found["found"] and found["data"] == {"text/plain": text + "\n", "text/html": f"<pre>{text}</pre>"}
 
 
 def test_without_debug_information_a_global_shows_its_bytes(notebook, compiler, tmp_path):
@@ -45,14 +49,72 @@ def test_without_debug_information_a_global_shows_its_bytes(notebook, compiler, 
 def test_a_global_no_cell_has_loaded_shows_its_initial_value(kernel, typed):
     defs = kernel.ok("double level = 2.5;", "defs")
     n = defs.messages[0]["content"]["execution_count"]
-    assert inspect(kernel, "level")["data"]["text/plain"] == f"level: double, 8 bytes, defined in In[{n}]\n2.5  (initial value)\n"
+    assert inspect(kernel, "level")["data"]["text/plain"] == f"level: double, 8 bytes, defined in In[{n}], line 1\n2.5  (initial value)\n"
 
 
 def test_a_function_and_a_macro_show_their_declaration(notebook):
-    cell = f"(In[{notebook.cell}])\n"
-    assert inspect(notebook, "x = step(1);", 6)["data"]["text/plain"] == "double step(double dt)\n" + cell
-    assert inspect(notebook, "LIMIT")["data"]["text/plain"] == "#define LIMIT 10\n" + cell
-    assert inspect(notebook, "hj_table_new")["data"]["text/plain"].endswith("(hj.h)\n")
+    cell = f"(In[{notebook.cell}], line %d)\n"
+    assert inspect(notebook, "x = step(1);", 6)["data"]["text/plain"] == "double step(double dt)\n" + cell % 6
+    assert inspect(notebook, "LIMIT")["data"]["text/plain"] == "#define LIMIT 10\n" + cell % 3
+    assert inspect(notebook, "hj_table_new")["data"]["text/plain"].splitlines()[-1].startswith("(hj.h, line ")
+
+
+TYPES = """struct Body { double x, v; };
+typedef struct Body Body, *BodyRef;
+typedef enum { RED, GREEN = 5 } Color;
+typedef double Vec[3];
+typedef int (*Op)(int);
+union Bits { float f; int i; };"""
+
+
+def test_types_show_their_source(kernel):
+    n = kernel.ok(TYPES, "types").messages[0]["content"]["execution_count"]
+    lines = TYPES.splitlines()
+    for name, line, source in [("Body", 1, lines[0][:-1]), ("BodyRef", 2, lines[1][:-1]), ("GREEN", 3, "enum { RED, GREEN = 5 }"),
+                               ("Color", 3, lines[2][:-1]), ("Vec", 4, lines[3][:-1]), ("Op", 5, lines[4][:-1]), ("Bits", 6, lines[5][:-1])]:
+        assert inspect(kernel, name)["data"]["text/plain"] == f"{source}\n(In[{n}], line {line})\n"
+    assert complete(kernel, "Bo")["matches"] == ["Body", "BodyRef"]
+
+
+def test_a_functions_definition_goes_before_its_prototype(kernel):
+    kernel.ok("int twice(int x);", "prototype")
+    n = kernel.ok("int twice(int x)\n{\n    return 2 * x;\n}", "definition").messages[0]["content"]["execution_count"]
+    assert inspect(kernel, "twice")["data"]["text/plain"] == f"int twice(int x)\n(In[{n}], line 1)\n"
+
+
+def test_what_a_statement_cell_declares_has_its_line(kernel):
+    n = kernel.ok("(void)0;\n#define SIDE 2\nenum { N = 4 };\nint grid[N];\ngrid[0] = SIDE;", "cell").messages[0]["content"]["execution_count"]
+    assert inspect(kernel, "SIDE")["data"]["text/plain"] == f"#define SIDE 2\n(In[{n}], line 2)\n"
+    assert inspect(kernel, "N")["data"]["text/plain"] == f"enum {{ N = 4 }}\n(In[{n}], line 3)\n"
+
+
+def href(kernel, name):
+    found = re.search('<a href="([^"]*)"[^>]*>([^<]*)</a>', inspect(kernel, name)["data"]["text/html"])
+    return found and found.groups()
+
+
+def test_the_place_links_to_the_defining_cell(start, compiler, typed):
+    """JupyterLab selects the cell of "<notebook>#cell-id=<id>"; Jupyter Server gives the notebook's path."""
+    k = start([CKERNEL], CC=compiler, JPY_SESSION_NAME="/home/m/a dir/my n\u00f3te & co.ipynb")
+    n = k.ok(DEFS, "0a1b-c_d").messages[0]["content"]["execution_count"]
+    k.ok("int count = 3;\ncount++;", "run")
+    file = "my%20n%C3%B3te%20%26%20co.ipynb"
+    assert href(k, "ball") == (f"{file}#cell-id=0a1b-c_d", f"In[{n}], line 5")
+    assert href(k, "step") == (f"{file}#cell-id=0a1b-c_d", f"In[{n}], line 6")
+    assert href(k, "count") == (f"{file}#cell-id=run", f"In[{n + 1}], line 1")
+    assert href(k, "hj_table_new") is None  # in no cell
+    n = k.ok(DEFS, "0a1b-c_d").messages[0]["content"]["execution_count"]  # run again: a new number, the same cell
+    assert href(k, "step") == (f"{file}#cell-id=0a1b-c_d", f"In[{n}], line 6")
+
+
+@pytest.mark.parametrize("env, cell", [({}, "defs"), ({"JPY_SESSION_NAME": "/tmp/console-1"}, "defs"),
+                                       ({"JPY_SESSION_NAME": "/tmp/n.ipynb"}, None),
+                                       ({"JPY_SESSION_NAME": "/tmp/n.ipynb"}, 'x"><b>')],
+                         ids=["no notebook", "a console", "no cell ids", "an id no notebook file holds"])
+def test_without_a_notebook_or_a_cell_id_no_link(start, env, cell):
+    k = start([CKERNEL], **env)
+    k.ok("int f(int x) { return x < 1 && x > 2; }", cell)
+    assert href(k, "f") is None and inspect(k, "f")["data"]["text/plain"].startswith("int f(int x)\n(")
 
 
 def test_an_unknown_name_is_not_found(notebook):

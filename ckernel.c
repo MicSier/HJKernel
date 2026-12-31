@@ -94,8 +94,8 @@ typedef enum { CELL_FAILED, CELL_DEFINITION, CELL_STATEMENT, CELL_PROGRAM } Buil
 
 static Defs defs = {0};
 static FileOwners file_owners = {0};  // every Def.file there was: a checkpoint may hold globals from any of them
-typedef struct { char *id, *decls, *names; } CellGlobals; // a statement cell's declarations at file scope (see
-                                                         // globalize()), and their names, a line each
+typedef struct { char *id, *decls, *names, *file; } CellGlobals; // a statement cell's declarations at file scope (see
+                                                                // globalize()), their names, a line each, and its #line file
 static struct { CellGlobals *items; size_t count, capacity; } cell_globals = {0};
 static char *cell_decls, *cell_names; // those of the statement cell being built, kept once it has run (NULL: none)
 static bool cell_keeps;               // the cell being built is a statement cell whose state stays (no test, no //%from:)
@@ -378,10 +378,11 @@ static void set_cell_globals(const char *id, const char *decls, const char *name
         free(cell_globals.items[i].id);
         free(cell_globals.items[i].decls);
         free(cell_globals.items[i].names);
+        free(cell_globals.items[i].file);
         cell_globals.items[i] = cell_globals.items[--cell_globals.count];
     }
     if (decls) {
-        CellGlobals g = { copy(id), copy(decls), copy(names) };
+        CellGlobals g = { copy(id), copy(decls), copy(names), cell_file() };
         da_append(&cell_globals, g);
     }
 }
@@ -2525,16 +2526,78 @@ static size_t code_points(const char *code, size_t bytes)
 
 static bool name_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
 
-// The functions a piece of code defines or declares at file scope ("double step(double dt)"), each as its name and
-// its declaration joined from tokens; and its #define names, with the directive as the declaration.
-typedef struct { char *name, *declaration, *file; } Declared;
+// What a piece of code declares at file scope, each as its name, its declaration and where it is: functions
+// ("double step(double dt)", joined from tokens), macros (the #define) and types (the source of the struct, union,
+// enum or typedef, for an enum's constants too).
+typedef struct { char *name, *declaration, *file; int line; bool body; } Declared; // body: not only a prototype
 typedef struct { Declared *items; size_t count, capacity; } Declareds;
 
-static void add_declared(Declareds *out, const char *name, size_t n, const char *declaration, const char *file)
+static void free_declared_item(Declared *d) { free(d->name), free(d->declaration), free(d->file); }
+
+// The first declaration of a name stays, but a function's definition takes the place of its prototype.
+static void add_declared(Declareds *out, const char *name, size_t n, const char *declaration, const char *file, int line, bool body)
 {
-    for (size_t i = 0; i < out->count; i++) if (strlen(out->items[i].name) == n && strncmp(out->items[i].name, name, n) == 0) return;
-    Declared d = { copy(temp_sprintf("%.*s", (int)n, name)), copy(declaration), copy(file) };
-    da_append(out, d);
+    Declared *old = NULL;
+    for (size_t i = 0; i < out->count && !old; i++)
+        if (strlen(out->items[i].name) == n && strncmp(out->items[i].name, name, n) == 0) old = &out->items[i];
+    if (old && (old->body || !body)) return;
+    Declared d = { copy(temp_sprintf("%.*s", (int)n, name)), copy(declaration), copy(file), line, body };
+    if (old) free_declared_item(old), *old = d;
+    else da_append(out, d);
+}
+
+// The line of a token in its cell: globalize() puts "#line 3 "In[5]"" before what it moves.
+static int cell_line(const char *code, const Token *t, size_t k)
+{
+    int n;
+    for (size_t i = k + 1; i-- > 0;)
+        if (t[i].kind == '#' && i != k && sscanf(code + t[i].start, "#line %d", &n) == 1) return n + t[k].line - t[i].line - 1;
+    return t[k].line;
+}
+
+static void types_in(const char *code, const Token *t, size_t count, const char *file, Declareds *out)
+{
+    for (size_t a = 0, end; a < count; a = end + 1) {
+        end = a;
+        if (t[a].kind == '#') continue;
+        size_t open = 0, close = 0; // the first braces of the statement a .. end
+        for (int depth = 0; end < count; end++) {
+            if (is_punct(code, &t[end], '{') && depth == 0 && !open) open = end;
+            if (is_punct(code, &t[end], '{') || is_punct(code, &t[end], '(') || is_punct(code, &t[end], '[')) depth++;
+            if (is_punct(code, &t[end], '}') || is_punct(code, &t[end], ')') || is_punct(code, &t[end], ']')) depth--;
+            if (depth < 0) depth = 0;
+            if (depth == 0 && open && !close && is_punct(code, &t[end], '}')) {
+                close = end;
+                if (open > a && is_punct(code, &t[open - 1], ')')) break; // a function's body ends the statement
+            }
+            if (depth == 0 && is_punct(code, &t[end], ';')) break;
+        }
+        if (end == count) break;
+        bool is_typedef = is_word(code, &t[a], "typedef");
+        size_t p = a;
+        while (p < end && (is_word(code, &t[p], "typedef") || is_word(code, &t[p], "static") || is_word(code, &t[p], "const"))) p++;
+        bool is_enum = is_word(code, &t[p], "enum");
+        if (close && (is_enum || is_word(code, &t[p], "struct") || is_word(code, &t[p], "union")) && open <= p + 2) {
+            const char *source = temp_sprintf("%.*s", (int)(t[close].end - t[p].start), code + t[p].start);
+            if (open == p + 2)
+                add_declared(out, code + t[p + 1].start, t[p + 1].end - t[p + 1].start, source, file, cell_line(code, t, p + 1), true);
+            for (size_t e = open + 1; is_enum && e < close; e++)
+                if (t[e].kind == 'w' && (e == open + 1 || is_punct(code, &t[e - 1], ',')))
+                    add_declared(out, code + t[e].start, t[e].end - t[e].start, source, file, cell_line(code, t, e), true);
+        }
+        if (!is_typedef) continue;
+        const char *source = temp_sprintf("%.*s", (int)(t[end].start - t[a].start), code + t[a].start);
+        int depth = 0;
+        for (size_t k = p; k < end; k++) { // "typedef struct P P, *Q;", "typedef double V[3];", "typedef int (*F)(int);"
+            if (depth == 0 && t[k].kind == 'w' && k > p
+                && (is_punct(code, &t[k + 1], ',') || is_punct(code, &t[k + 1], ';') || is_punct(code, &t[k + 1], '[')))
+                add_declared(out, code + t[k].start, t[k].end - t[k].start, source, file, cell_line(code, t, k), true);
+            if (depth == 0 && k + 2 < end && is_punct(code, &t[k], '(') && is_punct(code, &t[k + 1], '*') && t[k + 2].kind == 'w')
+                add_declared(out, code + t[k + 2].start, t[k + 2].end - t[k + 2].start, source, file, cell_line(code, t, k + 2), true);
+            if (is_punct(code, &t[k], '{') || is_punct(code, &t[k], '(') || is_punct(code, &t[k], '[')) depth++;
+            if (is_punct(code, &t[k], '}') || is_punct(code, &t[k], ')') || is_punct(code, &t[k], ']')) depth--;
+        }
+    }
 }
 
 static void declared_in(const char *code, const char *file, Declareds *out)
@@ -2553,7 +2616,7 @@ static void declared_in(const char *code, const char *file, Declareds *out)
                 for (w += 6; w < n && (d[w] == ' ' || d[w] == '\t'); w++) {}
                 size_t e = w;
                 while (e < n && name_char(d[e])) e++;
-                if (e > w) add_declared(out, d + w, e - w, temp_sprintf("%.*s", (int)n, d), file);
+                if (e > w) add_declared(out, d + w, e - w, temp_sprintf("%.*s", (int)n, d), file, cell_line(code, t, k), true);
             }
             first = k + 1;
             continue;
@@ -2576,7 +2639,8 @@ static void declared_in(const char *code, const char *file, Declareds *out)
                     da_append(&tidy, *c);
                 }
                 sb_append_null(&tidy);
-                add_declared(out, code + t[k].start, t[k].end - t[k].start, tidy.items, file);
+                add_declared(out, code + t[k].start, t[k].end - t[k].start, tidy.items, file, cell_line(code, t, k),
+                             is_punct(code, &t[close + 1], '{'));
                 sb_free(sig);
                 sb_free(tidy);
             }
@@ -2588,10 +2652,12 @@ static void declared_in(const char *code, const char *file, Declareds *out)
         }
         if (depth == 0 && is_punct(code, &t[k], ';')) first = k + 1, assigned = false;
     }
+    types_in(code, t, count, file, out);
     free(t);
 }
 
-// What the definitions declare (declared_in() each), and hj.h's functions once a definition includes it.
+// What the definitions declare (declared_in() each), the types and macros that statement cells' globals took along,
+// and hj.h's functions once a definition includes it.
 static void all_declared(Declareds *out)
 {
     bool hj = false;
@@ -2599,6 +2665,7 @@ static void all_declared(Declareds *out)
         declared_in(defs.items[i].code, defs.items[i].file, out);
         hj |= strstr(defs.items[i].code, "hj.h") != NULL;
     }
+    for (size_t i = 0; i < cell_globals.count; i++) declared_in(cell_globals.items[i].decls, cell_globals.items[i].file, out);
     String_Builder header = {0};
     if (hj && read_entire_file(temp_sprintf("%s/hj.h", include_dir), &header)) {
         sb_append_null(&header);
@@ -2609,7 +2676,7 @@ static void all_declared(Declareds *out)
 
 static void free_declared(Declareds *d)
 {
-    for (size_t i = 0; i < d->count; i++) free(d->items[i].name), free(d->items[i].declaration), free(d->items[i].file);
+    for (size_t i = 0; i < d->count; i++) free_declared_item(&d->items[i]);
     free(d->items);
 }
 
@@ -2622,9 +2689,44 @@ static const char *split_request(const char *payload, size_t *cursor)
     return code;
 }
 
+// The notebook cell a #line file ("In[3]") is, as the id Jupyter gave it, or NULL: no cell's (hj.h), or a frontend
+// that sends no ids, or none that a notebook file can hold.
+static const char *cell_id_of(const char *file)
+{
+    const char *id = NULL;
+    for (size_t i = 0; i < file_owners.count; i++) if (strcmp(file_owners.items[i].file, file) == 0) id = file_owners.items[i].id;
+    for (size_t i = 0; i < cell_globals.count; i++) if (strcmp(cell_globals.items[i].file, file) == 0) id = cell_globals.items[i].id;
+    size_t n = id ? strlen(id) : 0;
+    for (size_t i = 0; i < n; i++) if (!name_char(id[i]) && id[i] != '-') return NULL;
+    return n > 0 && n <= 64 ? id : NULL;
+}
+
+// Where something is defined, "In[3], line 2", as text and as HTML. In the HTML it is a link to the cell, which
+// JupyterLab follows by selecting it: "notebook.ipynb#cell-id=...", with the name the notebook had when the kernel
+// started (Jupyter Server says it in JPY_SESSION_NAME). "#cell-id=..." alone does nothing there.
+static void append_place(String_Builder *text, String_Builder *html, const char *file, int line)
+{
+    const char *path = getenv("JPY_SESSION_NAME"), *id = cell_id_of(file);
+    const char *notebook = path && strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    size_t n = notebook ? strlen(notebook) : 0;
+    bool link = id && n > 6 && strcmp(notebook + n - 6, ".ipynb") == 0;
+    const char *place = line > 0 ? temp_sprintf("%s, line %d", file, line) : file;
+    sb_append_cstr(text, place);
+    if (link) {
+        sb_append_cstr(html, "<a href=\"");
+        for (const char *c = notebook; *c; c++) {
+            if (name_char(*c) || *c == '-' || *c == '.') da_append(html, *c);
+            else sb_appendf(html, "%%%02X", (unsigned char)*c);
+        }
+        sb_appendf(html, "#cell-id=%s\" title=\"Go to the definition\">", id);
+    }
+    append_escaped(html, place, false);
+    if (link) sb_append_cstr(html, "</a>");
+}
+
 // Shift+Tab: answers an "inspect" frame with a MIME bundle for the name at the cursor, or an empty frame. A global:
-// its type, size, defining cell and value, read from the host as //%whos would; a function: its declaration; a
-// macro: its #define.
+// its type, size, defining cell and value, read from the host as //%whos would; a function, type or macro: its
+// declaration. The HTML has a link to the defining cell.
 static void inspect(const char *payload)
 {
     size_t cursor, start, end;
@@ -2632,33 +2734,55 @@ static void inspect(const char *payload)
     for (start = cursor; start > 0 && name_char(code[start - 1]); start--) {}
     for (end = cursor; name_char(code[end]); end++) {}
     const char *name = temp_sprintf("%.*s", (int)(end - start), code + start);
-    String_Builder text = {0}, json = {0}, error = {0};
+    String_Builder text = {0}, html = {0}, json = {0}, error = {0};
     Globals *list = end > start ? known_globals() : NULL;
     Global *g = list ? find_global(list, name) : NULL;
     char **values = NULL;
+    sb_append_cstr(&html, "<pre>");
     if (g && previews(list, &values, &error)) {
         char type[256] = "";
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
-        sb_appendf(&text, "%s%s%s, %zu bytes%s%s\n%s\n", name, type[0] ? ": " : "", type, g->size,
-                   g->file && g->file[0] ? ", defined in " : "", g->file ? g->file : "", values[g - list->items]);
+        const char *what = temp_sprintf("%s%s%s, %zu bytes", name, type[0] ? ": " : "", type, g->size);
+        sb_append_cstr(&text, what);
+        append_escaped(&html, what, false);
+        if (g->file && g->file[0]) {
+            sb_append_cstr(&text, ", defined in ");
+            sb_append_cstr(&html, ", defined in ");
+            append_place(&text, &html, g->file, g->line);
+        }
+        sb_appendf(&text, "\n%s\n", values[g - list->items]);
+        sb_append_cstr(&html, "\n");
+        append_escaped(&html, values[g - list->items], false);
     } else if (end > start) {
         Declareds declared = {0};
         all_declared(&declared);
-        for (size_t i = 0; i < declared.count; i++)
-            if (strcmp(declared.items[i].name, name) == 0)
-                sb_appendf(&text, "%s\n(%s)\n", declared.items[i].declaration, declared.items[i].file);
+        for (size_t i = 0; i < declared.count; i++) {
+            Declared *d = &declared.items[i];
+            if (strcmp(d->name, name) != 0) continue;
+            sb_appendf(&text, "%s\n(", d->declaration);
+            append_escaped(&html, d->declaration, false);
+            sb_append_cstr(&html, "\n(");
+            append_place(&text, &html, d->file, d->line);
+            sb_append_cstr(&text, ")\n");
+            sb_append_cstr(&html, ")");
+        }
         free_declared(&declared);
     }
     for (size_t i = 0; values && i < list->count; i++) free(values[i]);
     free(values);
     if (text.count > 0) {
+        sb_append_cstr(&html, "</pre>");
         sb_append_null(&text);
+        sb_append_null(&html);
         sb_append_cstr(&json, "{\"text/plain\": \"");
         append_escaped(&json, text.items, true);
+        sb_append_cstr(&json, "\", \"text/html\": \"");
+        append_escaped(&json, html.items, true);
         sb_append_cstr(&json, "\"}");
     }
     send_frame("inspect", json.items ? json.items : "", json.count);
     sb_free(text);
+    sb_free(html);
     sb_free(json);
     sb_free(error);
 }
