@@ -20,6 +20,9 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 | kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}`, or `{"language_info": {...}, "frames": ["display"], "implementation_version": "..."}`; the bridge reports `implementation_version` in Jupyter's `kernel_info_reply` |
 | bridge -> kernel | `cell`   | optional, right before `exec`: id of the notebook cell (when the frontend sends one) |
 | bridge -> kernel | `count`  | optional, right before `exec`: Jupyter's execution count of the cell, the `3` of `In [3]` (when it has one) |
+| bridge -> kernel | `inspect`, `complete` | Shift+Tab and Tab between cells, only to a kernel whose `info` lists them in `frames`: `<cursor_pos>\n<code>`, the position in Unicode code points as Jupyter counts it |
+| kernel -> bridge | `inspect` | the answer: a MIME bundle as JSON (`{"text/plain": "..."}`), or empty for nothing found |
+| kernel -> bridge | `complete` | the answer: `<start> <end>\n` (code points: the text the matches replace) and a match a line |
 | bridge -> kernel | `exec`   | code of the cell to run                                                  |
 | kernel -> bridge | `stdout` | output to show (any number of frames)                                   |
 | kernel -> bridge | `stderr` | output to show as stderr                                                |
@@ -117,6 +120,18 @@ next_id::last  int               4  In[8]  3
 ```
 
 Without debug information (TinyCC 0.9.27) the table has no types and shows each value's first bytes in hex.
+
+Between cells, Shift+Tab on a name shows what it is, and Tab completes the word before the cursor:
+
+- **Shift+Tab** on a global shows its type, size, defining cell and value, as `//%whos` would
+  (`ball: struct Body, 16 bytes, defined in In[2]` and `{x = 5.5254, v = -1.772}`). On a function of the
+  definitions it shows the declaration (`double step(double dt)`), and on a macro its `#define`. hj.h's functions
+  are included once a definition includes hj.h.
+- **Tab** offers, from the word typed so far: the globals, the functions and macros of the definitions (and of
+  hj.h, when a definition includes it), C's keywords and the words already in the cell. After `ball.` or `aim->`
+  it offers the members of that global's struct, which needs debug information.
+
+While a cell runs, the kernel is busy, and both wait until it ends.
 
 Before each statement cell the host forks: the cell runs in the child, and the parent waits as a
 checkpoint of the state before the cell. If the cell crashes, is interrupted or calls `exit()`, the
@@ -498,6 +513,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
+| [test_inspect.py](tests/test_inspect.py) | Shift+Tab and Tab: a global's type, cell and value (or bytes, or initial value), a function's declaration, a macro, nothing found, names by prefix, struct members, hj.h names, positions in code points, a kernel without the frames |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
