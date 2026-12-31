@@ -43,6 +43,54 @@ static void own_flags(Cmd *cmd, bool sanitize)
     if (sanitize) cmd_append(cmd, "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer");
 }
 
+// The first line git prints for args, run in this directory, or "" (no git, not a clone).
+static const char *git(const char *args)
+{
+#if MSVC
+    FILE *f = _popen(temp_sprintf("git %s 2>NUL", args), "r");
+#else
+    FILE *f = popen(temp_sprintf("git %s 2>/dev/null", args), "r");
+#endif
+    char line[4096] = "";
+    if (!f) return "";
+    if (!fgets(line, sizeof line, f)) line[0] = '\0';
+#if MSVC
+    _pclose(f);
+#else
+    pclose(f);
+#endif
+    line[strcspn(line, "\r\n")] = '\0';
+    return temp_strdup(line);
+}
+
+// "-DNAME=\"value\"", value escaped for a C string (the command runs without a shell).
+static const char *string_macro(const char *name, const char *value)
+{
+    String_Builder sb = {0};
+    sb_appendf(&sb, "-D%s=\"", name);
+    for (const char *c = value; *c; c++) {
+        if (*c == '"' || *c == '\\') da_append(&sb, '\\');
+        da_append(&sb, *c);
+    }
+    sb_append_cstr(&sb, "\"");
+    sb_append_null(&sb);
+    const char *macro = temp_strdup(sb.items);
+    sb_free(sb);
+    return macro;
+}
+
+// Which HJKernel this build is, for //%version and Jupyter's kernel_info: the commit, whether files differed from
+// it, the branch, the clone it came from and that clone's GitHub remote (to compare with its main).
+static void version_flags(Cmd *cmd)
+{
+    const char *remote = git("remote get-url origin");
+    cmd_append(cmd, string_macro("HJ_COMMIT", git("rev-parse HEAD")),
+               string_macro("HJ_CHANGED", git("status --porcelain --untracked-files=no")[0] ? "1" : ""),
+               string_macro("HJ_BRANCH", git("rev-parse --abbrev-ref HEAD")),
+               string_macro("HJ_SOURCE", git("rev-parse --show-toplevel")),
+               string_macro("HJ_REMOTE", remote[0] ? remote : "https://github.com/MicSier/HJKernel"));
+}
+
 // Cell builds find include/hj.h in dir/include/, next to ckernel, so every build directory has a copy.
 static bool copy_headers(const char *dir)
 {
@@ -60,19 +108,25 @@ static bool build(Cmd *cmd, const char *dir, bool sanitize)
 #if MSVC
     (void)sanitize;
     cmd_append(cmd, "cl.exe", "/nologo", "/std:c++20", "/EHsc", "/W3",
-               "/I", ZMQ_INCLUDE, "/I", CPPZMQ_INCLUDE,
+               "/I", ZMQ_INCLUDE, "/I", CPPZMQ_INCLUDE);
+    version_flags(cmd);
+    cmd_append(cmd,
                temp_sprintf("/Fe:%sHJNKernel.exe", dir), temp_sprintf("/Fo:%s", dir),
                "HJNKernel.cpp", ZMQ_LIB);
     if (!cmd_run(cmd)) return false;
-    cmd_append(cmd, "cl.exe", "/nologo", "/W3", temp_sprintf("/Fe:%sckernel.exe", dir), temp_sprintf("/Fo:%s", dir), "ckernel.c");
+    cmd_append(cmd, "cl.exe", "/nologo", "/W3");
+    version_flags(cmd);
+    cmd_append(cmd, temp_sprintf("/Fe:%sckernel.exe", dir), temp_sprintf("/Fo:%s", dir), "ckernel.c");
     return cmd_run(cmd);
 #else
     cmd_append(cmd, "c++", "-std=c++20");
     own_flags(cmd, sanitize);
+    version_flags(cmd);
     cmd_append(cmd, "-o", temp_sprintf("%sHJNKernel", dir), "HJNKernel.cpp", "-lzmq");
     if (!cmd_run(cmd)) return false;
     cmd_append(cmd, "cc");
     own_flags(cmd, sanitize);
+    version_flags(cmd);
     cmd_append(cmd, "-o", temp_sprintf("%sckernel", dir), "ckernel.c");
     if (!cmd_run(cmd)) return false;
 #  ifndef _WIN32

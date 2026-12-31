@@ -1,6 +1,7 @@
 """tools/hj_test.py: a notebook passes when its test cells pass and its other cells give their stored outputs,
 times aside."""
 import os
+import re
 import subprocess
 import sys
 
@@ -25,8 +26,12 @@ def hj_test(kernel_spec, tmp_path):
         nb.metadata["kernelspec"] = {"name": "hjtest", "display_name": "C (test)", "language": "c"}
         path = os.path.join(tmp_path, "notebook.ipynb")
         nbformat.write(nb, path)
-        return subprocess.run([sys.executable, os.path.join(ROOT, "tools", "hj_test.py"), path],
-                              env=kernel_spec(), capture_output=True, text=True, timeout=600)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "hj_test.py"), path],
+                           env=kernel_spec(), capture_output=True, text=True, timeout=600)
+        # Its first line says which build ran the notebook; the tests here look at the rest.
+        first, _, r.stdout = r.stdout.partition("\n")
+        assert re.fullmatch(r"kernel ([0-9a-f]{12}(\+changes)? \(.+\)|unknown .*)", first), first
+        return r
     return hj_test
 
 
