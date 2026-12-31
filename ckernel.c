@@ -85,6 +85,7 @@ typedef struct {
     Global *items;
     size_t count, capacity;
     struct Dwarf *dwarf; // owned: the globals' types
+    bool named;          // name_typedefs() was here
     char *defs;          // the #line files of the definitions its library was built from (see defs_files())
 } Globals;
 typedef struct { Globals workspace, resets; char *label; } Saved; // the state a host checkpoint holds
@@ -97,6 +98,11 @@ static FileOwners file_owners = {0};  // every Def.file there was: a checkpoint 
 typedef struct { char *id, *decls, *names, *file; } CellGlobals; // a statement cell's declarations at file scope (see
                                                                 // globalize()), their names, a line each, and its #line file
 static struct { CellGlobals *items; size_t count, capacity; } cell_globals = {0};
+// Notebook functions that show the values of a type (hj_viewer()): new_viewers are those the cell in progress names,
+// which count once it ends well. address: the function in the library loaded last, 0 when only its name is known.
+typedef struct { char *type, *function; size_t address; } Viewer;
+typedef struct { Viewer *items; size_t count, capacity; } Viewers;
+static Viewers viewers = {0}, new_viewers = {0};
 static char *cell_decls, *cell_names; // those of the statement cell being built, kept once it has run (NULL: none)
 static bool cell_keeps;               // the cell being built is a statement cell whose state stays (no test, no //%from:)
 static String_Builder source = {0};   // the program last written by write_source()
@@ -389,6 +395,7 @@ static void set_cell_globals(const char *id, const char *decls, const char *name
 
 // All definitions in notebook order. The cell either takes the place of its previous definition
 // (or goes last), or, as a statement cell, drops it and becomes the body of int function(void).
+static void append_viewers(String_Builder *sb);
 static bool write_source(const char *path, const char *id, const char *code, const char *function)
 {
     String_Builder *sb = &source;
@@ -409,7 +416,8 @@ static bool write_source(const char *path, const char *id, const char *code, con
                            "{ char *hj__t = hj__to; const char *hj__f = hj__from; while (hj__n--) *hj__t++ = *hj__f++; }\n");
     }
     if (function) sb_appendf(sb, "int %s(void) {\n#line 1 \"cell\"\n%s\n;return 0;\n}\n", function, code);
-    else if (!placed) sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
+    if (function && strcmp(function, "hj_cell") == 0) append_viewers(sb);
+    if (!function && !placed) sb_appendf(sb, "#line 1 \"cell\"\n%s\n", code);
     if (!function) append_cell_globals(sb, id); // a definition may not take their names
 
     return write_entire_file(path, sb->items, sb->count);
@@ -831,6 +839,36 @@ typedef struct { bool passed; char *where, *check, *values; } Check; // made by 
 typedef struct { Check *items; size_t count, capacity; } Checks;
 static Checks checks = {0};          // those of the cell running
 
+static void free_viewer(Viewer *v) { free(v->type), free(v->function); }
+
+// "<type>\n<function>\n<address>" from hj_viewer().
+static void add_viewer(const char *p, size_t n)
+{
+    char text[600], type[256], function[128];
+    size_t address;
+    snprintf(text, sizeof text, "%.*s", (int)n, p);
+    if (sscanf(text, "%255[^\n]\n%127[^\n]\n%zx", type, function, &address) != 3) return;
+    Viewer v = { copy(type), copy(function), address };
+    da_append(&new_viewers, v);
+}
+
+// The cell ended: its viewers count if it ended well. A new library is loaded then, so addresses of older ones go.
+static void settle_viewers(bool well)
+{
+    for (size_t i = 0; well && i < viewers.count; i++) viewers.items[i].address = 0;
+    for (size_t k = 0; k < new_viewers.count; k++) {
+        Viewer v = new_viewers.items[k];
+        for (size_t i = 0; well && i < viewers.count; i++)
+            if (strcmp(viewers.items[i].type, v.type) == 0) {
+                free_viewer(&viewers.items[i]);
+                viewers.items[i--] = viewers.items[--viewers.count];
+            }
+        if (well && v.address) da_append(&viewers, v); // NULL takes the type's viewer away
+        else free_viewer(&v);
+    }
+    new_viewers.count = 0;
+}
+
 static void clear_checks(void)
 {
     for (size_t i = 0; i < checks.count; i++) {
@@ -942,6 +980,8 @@ static void forward_displays(void)
         if (!newline || sscanf(header, "%31s %zu %79s", tag, &length, token) != 3 || displays.count - at < start + length) break;
         if (strcmp(tag, "check") == 0) {
             add_check(frame + start, length);
+        } else if (strcmp(tag, "viewer") == 0) {
+            add_viewer(frame + start, length);
         } else {
             forward(host.out, "stdout");
             forward(host.err, "stderr");
@@ -1032,6 +1072,7 @@ static void clear_globals(Globals *globals)
     globals->dwarf = NULL;
     free(globals->defs);
     globals->defs = NULL;
+    globals->named = false;
 }
 
 // The definitions as they are now, one #line file a line: a library built from other ones lacks some globals.
@@ -1114,6 +1155,7 @@ static bool is_c_name(const char *s)
 {
     if (!(isalpha((unsigned char)s[0]) || s[0] == '_') || (s[0] == '_' && (s[1] == '_' || isupper((unsigned char)s[1]))))
         return false;
+    if (strncmp(s, "hj__", 4) == 0) return false; // ours, such as append_viewers()'
     for (; *s; s++)
         if (!isalnum((unsigned char)*s) && *s != '_') return false;
     return true;
@@ -1482,6 +1524,7 @@ static bool host_run(const char *library, const char *function, const char *code
     cell_end[0] = '\0';
 
     Answer a = host_answer(true, &payload);
+    settle_viewers(a == HOST_OK);
     int result = 0, checkpoints = 0, dropped = 0;
     if (a == HOST_OK) {
         sscanf(payload.items, "%lf %lf %lf %d %d %d", &ms[0], &ms[1], &ms[2], &result, &checkpoints, &dropped);
@@ -1541,6 +1584,7 @@ static bool host_copies(const char *library, const char *from, int times, double
     send_command("test", command.items);
     sb_free(command);
     Answer a = host_answer(true, &payload);
+    settle_viewers(false); // a copy's
     if (a == HOST_OK) {
         sscanf(payload.items, "%lf %lf %lf %lf %d", &ms[0], &low, &ms[2], &high, &result);
         if (times > 1)
@@ -1682,6 +1726,7 @@ static bool undo(const char *code, String_Builder *error)
     } else {
         send_command("undo", "");
         Answer a = host_answer(true, &payload);
+        for (size_t i = 0; i < viewers.count; i++) viewers.items[i].address = 0; // another library is the last one now
         if ((ok = a == HOST_BACK)) {
             char *label = restore_saved();
             send_text("stdout", temp_sprintf("undo: back to before %s (%zu more possible)\n", label, saved.count));
@@ -1843,10 +1888,137 @@ static void bits_value(const DwarfMember *m, const unsigned char *b, size_t n, S
     sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
 }
 
-// A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
-// struct, a char array as a string. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
-static void preview(const DwarfType *t, const unsigned char *b, size_t n, String_Builder *sb, int depth)
+// Where the bytes of a value come from: 'r' and 'a' as the host's "read" takes them, or 0 (initial bytes, or a
+// running host), and then neither a viewer nor a string behind a pointer can be asked for.
+typedef struct { char kind; uint64_t address; } Place;
+
+static Place place_at(Place p, size_t offset) { return p.kind ? (Place){ p.kind, p.address + offset } : p; }
+
+static void from_hex(const char *hex, String_Builder *bytes);
+static bool host_lost;       // the host ended while previews were made: whoever made them calls forget_lost()
+static bool viewer_used;     // a viewer's text is in the preview
+static size_t viewer_limit = 1; // times 300 bytes of a viewer's text, or 1000 of a formula and 10 of its rows, are shown
+
+static bool ask_host(const char *tag, const char *payload, String_Builder *answer, bool *refused)
 {
+    if (refused) *refused = false;
+    if (host_lost || !host_ready()) return false;
+    send_command(tag, payload);
+    Answer a = host_answer(true, answer);
+    host_lost = a != HOST_OK && a != HOST_ERROR;
+    if (refused) *refused = a == HOST_ERROR;
+    return a == HOST_OK;
+}
+
+static void forget_lost(void)
+{
+    if (host_lost) forget_workspace();
+    host_lost = false;
+}
+
+// Bytes of the host's memory; for kind 's', as many of size as there are to read.
+static bool read_at(char kind, uint64_t address, size_t size, String_Builder *bytes)
+{
+    String_Builder answer = {0};
+    char request[80];
+    snprintf(request, sizeof request, "%c %zx %zu\n", kind, (size_t)address, size);
+    bool ok = ask_host("read", request, &answer, NULL) && answer.items[0] != '-';
+    if (ok) from_hex(answer.items, bytes);
+    sb_free(answer);
+    return ok;
+}
+
+// How many bytes the UTF-8 character at b takes, of at most n: 0 when it is none, or a control character.
+static size_t character(const unsigned char *b, size_t n)
+{
+    size_t size = b[0] < 0x80 ? 1 : b[0] >= 0xC2 && b[0] < 0xE0 ? 2 : (b[0] & 0xF0) == 0xE0 ? 3 : b[0] >= 0xF0 && b[0] < 0xF5 ? 4 : 0;
+    if (size == 0 || size > n || (size == 1 && (b[0] < 32 || b[0] == 127) && b[0] != '\n' && b[0] != '\t')) return 0;
+    for (size_t i = 1; i < size; i++) if ((b[i] & 0xC0) != 0x80) return 0;
+    return size;
+}
+
+// A string of n bytes at most as a C literal, cut at 40 bytes: "ball", "a \"q\"", "a long one"...
+static void string_value(const unsigned char *b, size_t n, String_Builder *sb)
+{
+    sb_append_cstr(sb, "\"");
+    size_t i = 0, size;
+    for (; i < n && b[i]; i += size) {
+        size = character(b + i, n - i);
+        if (i + (size ? size : 1) > 40) break;
+        if (b[i] == '"' || b[i] == '\\') sb_appendf(sb, "\\%c", b[i]);
+        else if (b[i] == '\n' || b[i] == '\t') sb_append_cstr(sb, b[i] == '\n' ? "\\n" : "\\t");
+        else if (size) sb_append_buf(sb, (const char *)b + i, size);
+        else sb_appendf(sb, "\\x%02x", b[i]), size = 1;
+    }
+    sb_append_cstr(sb, i < n && b[i] ? "\"..." : "\"");
+}
+
+// Whether the first bytes behind a char * are text: one to freed or other memory seldom has any.
+static bool is_text(const unsigned char *b, size_t n)
+{
+    for (size_t i = 0, size; i < n && b[i]; i += size)
+        if ((size = character(b + i, n - i)) == 0) return n - i < 4 && n > 40; // cut within a character
+    return true;
+}
+
+// The viewer for a type, by one of its typedefs' names or as "struct Name", or NULL.
+static const Viewer *viewer_of(const DwarfType *t)
+{
+    for (; t && viewers.count > 0; t = t->target) {
+        const char *tag = t->kind == DW_STRUCT ? "struct " : t->kind == DW_UNION ? "union " : t->kind == DW_ENUM ? "enum " : "";
+        if (t->name && (t->kind == DW_TYPEDEF || *tag))
+            for (size_t i = 0; i < viewers.count; i++)
+                if (strncmp(viewers.items[i].type, tag, strlen(tag)) == 0 && strcmp(viewers.items[i].type + strlen(tag), t->name) == 0)
+                    return &viewers.items[i];
+        if (t->kind != DW_TYPEDEF && t->kind != DW_CONST && t->kind != DW_VOLATILE && t->kind != DW_RESTRICT) break;
+    }
+    return NULL;
+}
+
+// What the viewer says of the value at a place. When it says nothing, note says why, for after the plain preview.
+static bool view_value(const Viewer *v, Place at, String_Builder *sb, char *note, size_t note_size)
+{
+    String_Builder text = {0};
+    bool refused;
+    bool ok = ask_host("view", temp_sprintf("%zx %s %c %zx", v->address, v->function, at.kind, (size_t)at.address), &text, &refused);
+    note[0] = '\0';
+    if (refused && strncmp(text.items, "not in", 6) != 0) snprintf(note, note_size, "  (%s %s)", v->function, text.items);
+    if (ok) {
+        size_t n = strlen(text.items);
+        while (n > 0 && isspace((unsigned char)text.items[n - 1])) text.items[--n] = '\0';
+        size_t rows = 1;
+        for (const char *p = text.items; (p = strstr(p, "\\\\")); p += 2) rows++;
+        bool formula = text.items[0] == '$', big = n > 1000 * viewer_limit || sb->count + n > 2000 * viewer_limit || rows > 10 * viewer_limit;
+        if (formula && big) { // cut short it would not typeset, and whole it would fill the page
+            snprintf(note, note_size, "  (a formula of %zu characters)", n);
+            ok = false;
+        } else {
+            size_t cut = !formula && n > 300 * viewer_limit ? 300 * viewer_limit : n;
+            while (cut < n && (text.items[cut] & 0xC0) == 0x80) cut--;
+            sb_append_buf(sb, text.items, cut);
+            if (cut < n) sb_append_cstr(sb, "...");
+            viewer_used |= formula;
+        }
+    }
+    sb_free(text);
+    return ok;
+}
+
+// A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
+// struct, a char array and what a char * points at as a string. A type's viewer comes first, wherever a value of
+// that type is. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
+static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t n, String_Builder *sb, int depth)
+{
+    const Viewer *v = at.kind ? viewer_of(t) : NULL;
+    if (v) {
+        char note[256];
+        if (view_value(v, at, sb, note, sizeof note)) return;
+        if (note[0]) {
+            preview(t, (Place){0}, b, n, sb, depth);
+            sb_append_cstr(sb, note);
+            return;
+        }
+    }
     t = bare(t);
     size_t size = t ? dwarf_size(t) : n;
     if (!t || t->kind == DW_VOID || t->kind == DW_FUNCTION || (size > n && t->kind != DW_ARRAY && t->kind != DW_STRUCT)) {
@@ -1865,15 +2037,21 @@ static void preview(const DwarfType *t, const unsigned char *b, size_t n, String
         else sb_appendf(sb, "%lld", v);
     } else if (t->kind == DW_POINTER) {
         uint64_t p = little_endian(b, size);
-        if (p) sb_appendf(sb, "0x%llx", (unsigned long long)p);
+        const DwarfType *to = bare(t->target);
+        String_Builder text = {0};
+        if (p && at.kind && to && to->kind == DW_BASE && to->name && strcmp(to->name, "char") == 0 && read_at('s', p, 44, &text)
+            && is_text((const unsigned char *)text.items, text.count))
+            string_value((const unsigned char *)text.items, text.count, sb);
+        else if (p) sb_appendf(sb, "0x%llx", (unsigned long long)p);
         else sb_append_cstr(sb, "NULL");
+        sb_free(text);
     } else if (t->kind == DW_ARRAY && t->dims > 1 && t->counts[0] > 0) { // int [3][2]: rows of int [2]
         DwarfType row = *t;
         row.counts++, row.dims--, row.size = size / (size_t)t->counts[0];
         sb_append_cstr(sb, "{");
         for (long long i = 0; i < t->counts[0] && i < 8 && (size_t)i * row.size < n; i++) {
             if (i) sb_append_cstr(sb, ", ");
-            preview(&row, b + i * row.size, n - i * row.size, sb, depth);
+            preview(&row, place_at(at, i * row.size), b + i * row.size, n - i * row.size, sb, depth);
         }
         sb_append_cstr(sb, t->counts[0] > 8 ? ", ...}" : "}");
     } else if (t->kind == DW_ARRAY) {
@@ -1881,21 +2059,14 @@ static void preview(const DwarfType *t, const unsigned char *b, size_t n, String
         size_t each = dwarf_size(e), count = each ? size / each : 0;
         if (count > n / (each ? each : 1)) count = n / (each ? each : 1);
         if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")) { // a string
-            sb_append_cstr(sb, "\"");
-            size_t i = 0;
-            for (; i < count && i < 40 && b[i]; i++) {
-                if (b[i] == '"' || b[i] == '\\') sb_appendf(sb, "\\%c", b[i]);
-                else if (b[i] >= 32 && b[i] < 127) da_append(sb, (char)b[i]);
-                else sb_appendf(sb, "\\x%02x", b[i]);
-            }
-            sb_append_cstr(sb, i < count && b[i] ? "\"..." : "\"");
+            string_value(b, count, sb);
             return;
         }
         sb_append_cstr(sb, "{");
         for (size_t i = 0; i < count && i < 8; i++) {
             if (i) sb_append_cstr(sb, ", ");
             if (depth > 0) { sb_append_cstr(sb, "..."); break; }
-            preview(e, b + i * each, each, sb, depth + 1);
+            preview(t->target, place_at(at, i * each), b + i * each, each, sb, depth + 1);
         }
         if (count > 8 && depth == 0) sb_append_cstr(sb, ", ...");
         sb_append_cstr(sb, "}");
@@ -1904,14 +2075,14 @@ static void preview(const DwarfType *t, const unsigned char *b, size_t n, String
         sb_append_cstr(sb, "{");
         for (size_t i = 0; i < t->member_count && i < 8; i++) {
             const DwarfMember *m = &t->members[i];
-            size_t at = m->offset > 0 ? (size_t)m->offset : 0;
+            size_t in = m->offset > 0 ? (size_t)m->offset : 0;
             sb_appendf(sb, "%s%s = ", i ? ", " : "", m->name ? m->name : "?");
-            if (at >= n) {
+            if (in >= n) {
                 sb_append_cstr(sb, "...");
             } else if (m->bit_size) {
-                bits_value(m, b + at, n - at, sb);
+                bits_value(m, b + in, n - in, sb);
             } else {
-                preview(m->type, b + at, n - at, sb, depth + 1);
+                preview(m->type, place_at(at, in), b + in, n - in, sb, depth + 1);
             }
         }
         if (t->member_count > 8) sb_append_cstr(sb, ", ...");
@@ -1966,12 +2137,14 @@ static bool defined_built;    // whether those definitions built
 // The globals of the definitions as they are now, with their types: the workspace's when its library is as new
 // as the definitions, else those of a library of the definitions, built once for each state of them, whose
 // globals carry their initial values. NULL when there are none.
+static void name_typedefs(Globals *list);
 static Globals *known_globals(void)
 {
     bool live = host_ready() && workspace.count > 0;
     char *now = defs_files();
     if (live && workspace.defs && strcmp(workspace.defs, now) == 0) {
         free(now);
+        name_typedefs(&workspace);
         return &workspace;
     }
     if (!defined.defs || strcmp(defined.defs, now) != 0) {
@@ -1996,6 +2169,7 @@ static Globals *known_globals(void)
     } else {
         free(now);
     }
+    name_typedefs(&defined);
     if (defined.count > 0 || !live) return defined.count > 0 ? &defined : NULL;
     return &workspace; // the definitions do not build: those loaded last
 }
@@ -2017,8 +2191,10 @@ static void from_hex(const char *hex, String_Builder *bytes)
 }
 
 // The value of each global in list as a preview, in values (malloc'd, parallel to list): from the host when the
-// workspace holds the global as the next library would take it over, else its initial value, marked so.
-static bool previews(Globals *list, char ***values, String_Builder *error)
+// workspace holds the global as the next library would take it over, else its initial value, marked so. typeset
+// (malloc'd, or NULL for no interest): which hold a viewer's formula.
+static bool as_array(const Global *g, const String_Builder *bytes, DwarfType *array, uint64_t *address);
+static bool previews(Globals *list, char ***values, bool **typeset, String_Builder *error)
 {
     bool ok = true;
     Global **held = calloc(list->count, sizeof *held);
@@ -2044,23 +2220,35 @@ static bool previews(Globals *list, char ***values, String_Builder *error)
         }
     }
     *values = calloc(list->count, sizeof **values);
+    if (typeset) *typeset = calloc(list->count, sizeof **typeset);
     for (size_t i = 0; ok && i < list->count; i++) {
         Global *g = &list->items[i];
         const char *hex = lines[i];
         value.count = bytes.count = 0;
+        viewer_used = false;
+        DwarfType array;
+        uint64_t address;
         if (held[i] && hex && *hex != '-') {
             from_hex(hex, &bytes);
-            preview(g->dtype, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+            if (as_array(g, &bytes, &array, &address)) {
+                if (read_at('a', address, array.size < 4096 ? array.size : 4096, &bytes))
+                    preview(&array, (Place){ 'a', address }, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+                else
+                    sb_append_cstr(&value, "(cannot be read)");
+            } else {
+                preview(g->dtype, (Place){ 'r', held[i]->addr }, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+            }
         } else if (held[i]) {
             sb_append_cstr(&value, "(cannot be read)");
         } else if (g->initial) {
-            preview(g->dtype, (const unsigned char *)g->initial, g->initial_size, &value, 0);
+            preview(g->dtype, (Place){0}, (const unsigned char *)g->initial, g->initial_size, &value, 0);
             sb_append_cstr(&value, "  (initial value)");
         } else {
             sb_append_cstr(&value, "(not loaded yet)");
         }
         sb_append_null(&value);
         (*values)[i] = copy(value.items);
+        if (typeset) (*typeset)[i] = viewer_used;
     }
     free(held);
     free(lines);
@@ -2068,7 +2256,102 @@ static bool previews(Globals *list, char ***values, String_Builder *error)
     sb_free(answer);
     sb_free(value);
     sb_free(bytes);
-    return ok;
+    return ok; // the caller ends with forget_lost(): list may be the workspace
+}
+
+// "//%view xs[n]": the pointer xs is shown as an array of n elements, n a number or an integer global.
+typedef struct { char *name, *length; long long count; } View;
+static struct { View **items; size_t count, capacity; } views = {0}; // pointers: a row's type points at count
+
+static View *find_view(const char *name)
+{
+    for (size_t i = 0; i < views.count; i++) if (strcmp(views.items[i]->name, name) == 0) return views.items[i];
+    return NULL;
+}
+
+static bool has_view(const Global *g) { return find_view(g->name) != NULL; }
+
+// The value of an integer global now, for a view's length; false when there is none of that name.
+static bool integer_global(const char *name, long long *value)
+{
+    Globals *list = known_globals();
+    Global *g = list ? find_global(list, name) : NULL, *held = g ? held_global(list, g) : NULL;
+    const DwarfType *t = g ? bare(g->dtype) : NULL;
+    if (!t || t->size > 8 || (t->kind != DW_ENUM && (t->kind != DW_BASE || strcmp(t->name, "float") == 0 || strcmp(t->name, "double") == 0)))
+        return false;
+    String_Builder bytes = {0};
+    if (held) read_at('r', held->addr, t->size, &bytes);
+    else if (g->initial) sb_append_buf(&bytes, g->initial, g->initial_size);
+    uint64_t u = bytes.count >= t->size ? little_endian((const unsigned char *)bytes.items, t->size) : 0;
+    if (t->size < 8 && u >> (8 * t->size - 1) && !(t->name && strstr(t->name, "unsigned"))) u = 0; // negative
+    *value = (long long)u;
+    sb_free(bytes);
+    return true;
+}
+
+// The array that a pointer global with a view stands for, given the pointer's bytes.
+static bool as_array(const Global *g, const String_Builder *bytes, DwarfType *array, uint64_t *address)
+{
+    View *v = find_view(g->name);
+    const DwarfType *t = v ? bare(g->dtype) : NULL;
+    if (!t || t->kind != DW_POINTER || bytes->count != 8 || dwarf_size(t->target) == 0) return false;
+    *address = little_endian((const unsigned char *)bytes->items, 8);
+    if (isdigit((unsigned char)v->length[0])) v->count = atoll(v->length);
+    else if (!integer_global(v->length, &v->count)) return false;
+    if (v->count > 1000000000) v->count = 1000000000;
+    if (*address == 0 || v->count <= 0) return false;
+    *array = (DwarfType){ .kind = DW_ARRAY, .target = t->target, .counts = &v->count, .dims = 1,
+                          .size = (size_t)v->count * dwarf_size(t->target), .complete = true };
+    return true;
+}
+
+// A cell of "//%view xs[n]" lines ("//%view xs" ends it): sets them, and prints what they show.
+static bool view_lines(const char *code, String_Builder *error)
+{
+    Globals *list = known_globals();
+    String_View rest = sv_from_cstr(code);
+    while (rest.count > 0) {
+        String_View line = next_line(&rest);
+        char name[128] = "", length[128] = "", end[4] = "";
+        if (line.count == 0) continue;
+        const char *text = temp_sprintf("%.*s", (int)line.count, line.data);
+        int fields = sscanf(text, "//%%view %127[A-Za-z0-9_] [ %127[A-Za-z0-9_] %3s", name, length, end);
+        if (!sv_starts_with(line, sv_from_cstr("//%view")) || fields == 2 || fields < 1 || (fields == 3 && strcmp(end, "]") != 0)) {
+            sb_appendf(error, "a cell with //%%view holds only lines like //%%view xs[10], //%%view xs[n] or //%%view xs, not: %s", text);
+            return false;
+        }
+        Global *g = list ? find_global(list, name) : NULL;
+        const DwarfType *t = g ? bare(g->dtype) : NULL;
+        long long count = 0;
+        if (!g) sb_appendf(error, "no global is named %s", name);
+        else if (!t) sb_appendf(error, "the type of %s is not known: %s writes no debug information", name, session_cc);
+        else if (t->kind != DW_POINTER || dwarf_size(t->target) == 0) sb_appendf(error, "%s is not a pointer to elements", name);
+        else if (fields == 3 && !isdigit((unsigned char)length[0]) && !integer_global(length, &count))
+            sb_appendf(error, "%s is not a number or an integer global", length);
+        if (error->count > 0) return false;
+        View *v = find_view(name);
+        if (fields == 1 && v) {
+            size_t i = 0;
+            while (views.items[i] != v) i++;
+            views.items[i] = views.items[--views.count];
+            forget_shown(); // rows may point at its count
+            free(v->name), free(v->length), free(v);
+        } else if (fields == 3) {
+            if (!v) {
+                v = calloc(1, sizeof *v);
+                v->name = copy(name);
+                da_append(&views, v);
+            }
+            free(v->length);
+            v->length = copy(length);
+        }
+        char **values = NULL;
+        if (previews(&(Globals){ .items = g, .count = 1 }, &values, NULL, error)) send_text("stdout", temp_sprintf("%s = %s\n", name, values[0]));
+        if (values) free(values[0]);
+        free(values);
+        if (error->count > 0) return false;
+    }
+    return true;
 }
 
 // "//%whos": a table of the globals of the definitions (known_globals()), in notebook order, with type, size,
@@ -2082,15 +2365,17 @@ static bool whos(const char *code, String_Builder *error)
         return false;
     }
     Globals *list = known_globals();
-    if ((defs.count > 0 || cell_globals.count > 0) && !defined_built && list == &workspace)
+    if (list == &workspace && defined.defs && !defined_built && strcmp(defined.defs, workspace.defs ? workspace.defs : "") != 0)
         send_text("stderr", "note: the definitions did not build, so the table has only the globals already loaded\n");
     if (!list || list->count == 0) {
         send_text("stdout", "no globals\n");
         return true;
     }
     char **values = NULL;
-    if (!previews(list, &values, error)) {
+    bool *typeset = NULL;
+    if (!previews(list, &values, &typeset, error)) {
         free(values);
+        free(typeset);
         return false;
     }
     Global **order = malloc(list->count * sizeof *order);
@@ -2124,9 +2409,10 @@ static bool whos(const char *code, String_Builder *error)
         append_escaped(&html, type, false);
         sb_appendf(&html, "</code></td><td>%zu</td><td style=\"text-align: left\">", g->size);
         append_escaped(&html, cell, false);
-        sb_append_cstr(&html, "</td><td style=\"text-align: left\"><code>");
+        bool math = typeset[g - list->items]; // MathJax leaves <code> alone
+        sb_append_cstr(&html, math ? "</td><td style=\"text-align: left\">" : "</td><td style=\"text-align: left\"><code>");
         append_escaped(&html, value, false);
-        sb_append_cstr(&html, "</code></td></tr>\n");
+        sb_append_cstr(&html, math ? "</td></tr>\n" : "</code></td></tr>\n");
     }
     sb_append_cstr(&html, "</table>");
     sb_append_null(&html);
@@ -2700,6 +2986,97 @@ static void free_declared(Declareds *d)
     free(d->items);
 }
 
+// TinyCC's debug information has no typedef names. Gives the globals that code declares with one ("static ExprIndex P,
+// h[3];") a type with that name, in place of what the typedef stands for.
+static void name_typedefs_in(const char *code, const char *file, Globals *list)
+{
+    static const char *const before[] = { "static", "const", "extern", "volatile", NULL };
+    static const char *const not_names[] = { "struct", "union", "enum", "typedef", "void", "char", "short", "int", "long",
+        "float", "double", "signed", "unsigned", "_Bool", "bool", "typeof", "__typeof__", "_Atomic", "return", NULL };
+    size_t count;
+    Token *t;
+    tokenize(code, strlen(code), &t, &count);
+    for (size_t a = 0, end; a < count; a = end + 1) {
+        end = a;
+        if (t[a].kind == '#') continue;
+        bool block = false;
+        for (int depth = 0; end < count; end++) {
+            if (depth == 0 && is_punct(code, &t[end], '{') && end > a && is_punct(code, &t[end - 1], ')')) block = true;
+            if (is_punct(code, &t[end], '{') || is_punct(code, &t[end], '(') || is_punct(code, &t[end], '[')) depth++;
+            if (is_punct(code, &t[end], '}') || is_punct(code, &t[end], ')') || is_punct(code, &t[end], ']')) depth--;
+            if (depth <= 0 && (is_punct(code, &t[end], ';') || (block && is_punct(code, &t[end], '}')))) break;
+        }
+        size_t p = a;
+        while (p < end && end < count && word_in(code, &t[p], before)) p++;
+        if (block || p + 1 >= end || t[p].kind != 'w' || word_in(code, &t[p], not_names)) continue;
+        const char *name = temp_sprintf("%.*s", (int)(t[p].end - t[p].start), code + t[p].start);
+        for (p++; p < end; p++) { // a declarator: *... name [n]..., then all up to its comma
+            size_t stars = 0, dims = 0;
+            for (; p < end && (is_punct(code, &t[p], '*') || word_in(code, &t[p], before)); p++) stars += is_punct(code, &t[p], '*');
+            if (p == end || t[p].kind != 'w') break;
+            Global *g = find_global(list, temp_sprintf("%.*s", (int)(t[p].end - t[p].start), code + t[p].start));
+            int depth = 0;
+            for (bool initial = false; ++p < end && (depth > 0 || !is_punct(code, &t[p], ','));) {
+                if (depth == 0 && is_punct(code, &t[p], '=')) initial = true;
+                if (depth == 0 && !initial && is_punct(code, &t[p], '[')) dims++;
+                if (is_punct(code, &t[p], '{') || is_punct(code, &t[p], '(') || is_punct(code, &t[p], '[')) depth++;
+                if (is_punct(code, &t[p], '}') || is_punct(code, &t[p], ')') || is_punct(code, &t[p], ']')) depth--;
+            }
+            if (!g || !g->dtype || !g->file || strcmp(g->file, file) != 0) continue;
+            bool known = false;
+            for (const DwarfType *u = g->dtype; u && u->kind != DW_STRUCT && u->kind != DW_UNION && u->kind != DW_FUNCTION; u = u->target)
+                known |= u->kind == DW_TYPEDEF;
+            DwarfType **link = &g->dtype;
+            if (dims > 0 && !known) {
+                if ((*link)->kind != DW_ARRAY || (*link)->dims != dims) continue; // the typedef is an array too
+                DwarfType *array = dwarf__alloc(&list->dwarf->arena, sizeof *array);
+                *array = **link;
+                *link = array;
+                link = &array->target;
+            }
+            for (; stars > 0 && !known && *link && (*link)->kind == DW_POINTER; stars--) {
+                DwarfType *pointer = dwarf__alloc(&list->dwarf->arena, sizeof *pointer);
+                *pointer = **link;
+                *link = pointer;
+                link = &pointer->target;
+            }
+            if (known || stars > 0 || !*link) continue;
+            DwarfType *named = dwarf__alloc(&list->dwarf->arena, sizeof *named);
+            named->kind = DW_TYPEDEF;
+            named->name = strcpy(dwarf__alloc(&list->dwarf->arena, strlen(name) + 1), name);
+            named->size = dwarf_size(*link);
+            named->complete = true;
+            named->target = *link;
+            *link = named;
+        }
+    }
+    free(t);
+}
+
+static void name_typedefs(Globals *list)
+{
+    if (list->named || !list->dwarf) return;
+    list->named = true;
+    for (size_t i = 0; i < defs.count; i++) name_typedefs_in(defs.items[i].code, defs.items[i].file, list);
+    for (size_t i = 0; i < cell_globals.count; i++) name_typedefs_in(cell_globals.items[i].decls, cell_globals.items[i].file, list);
+}
+
+// After a statement cell: a pointer to each viewer that the definitions define, for the host to find in this library.
+static void append_viewers(String_Builder *sb)
+{
+    Declareds declared = {0};
+    for (size_t i = 0; viewers.count > 0 && i < defs.count; i++) declared_in(defs.items[i].code, defs.items[i].file, &declared);
+    for (size_t i = 0; i < viewers.count; i++)
+        for (size_t k = 0, once = 0; k < declared.count && !once; k++) {
+            const char *f = viewers.items[i].function;
+            if (!declared.items[k].body || strcmp(declared.items[k].name, f) != 0) continue;
+            for (size_t j = 0; j < i; j++) once |= strcmp(viewers.items[j].function, f) == 0; // for another type too
+            if (!once) sb_appendf(sb, "const void *const hj__viewer_%s = (const void *)%s;\n", f, f);
+            once = 1;
+        }
+    free_declared(&declared);
+}
+
 // "<cursor_pos>\n<code>" from the bridge: the code and the byte offset of the cursor in it.
 static const char *split_request(const char *payload, size_t *cursor)
 {
@@ -2758,8 +3135,10 @@ static void inspect(const char *payload)
     Globals *list = end > start ? known_globals() : NULL;
     Global *g = list ? find_global(list, name) : NULL;
     char **values = NULL;
+    bool *typeset = NULL;
+    viewer_limit = 20; // there is room for one value
     sb_append_cstr(&html, "<pre>");
-    if (g && previews(list, &values, &error)) {
+    if (g && previews(&(Globals){ .items = g, .count = 1 }, &values, &typeset, &error)) {
         char type[256] = "";
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
         const char *what = temp_sprintf("%s%s%s, %zu bytes", name, type[0] ? ": " : "", type, g->size);
@@ -2770,9 +3149,10 @@ static void inspect(const char *payload)
             sb_append_cstr(&html, ", defined in ");
             append_place(&text, &html, g->file, g->line);
         }
-        sb_appendf(&text, "\n%s\n", values[g - list->items]);
-        sb_append_cstr(&html, "\n");
-        append_escaped(&html, values[g - list->items], false);
+        sb_appendf(&text, "\n%s\n", values[0]);
+        sb_append_cstr(&html, typeset[0] ? "</pre><div>" : "\n"); // MathJax leaves <pre> alone
+        append_escaped(&html, values[0], false);
+        if (typeset[0]) sb_append_cstr(&html, "</div><pre>");
     } else if (end > start) {
         Declareds declared = {0};
         all_declared(&declared);
@@ -2788,8 +3168,10 @@ static void inspect(const char *payload)
         }
         free_declared(&declared);
     }
-    for (size_t i = 0; values && i < list->count; i++) free(values[i]);
+    viewer_limit = 1;
+    if (values) free(values[0]);
     free(values);
+    free(typeset);
     if (text.count > 0) {
         sb_append_cstr(&html, "</pre>");
         sb_append_null(&text);
@@ -2801,6 +3183,7 @@ static void inspect(const char *payload)
         sb_append_cstr(&json, "\"}");
     }
     send_frame("inspect", json.items ? json.items : "", json.count);
+    forget_lost();
     sb_free(text);
     sb_free(html);
     sb_free(json);
@@ -2965,6 +3348,12 @@ static void variables(const char *payload)
             r.address = held ? held->addr : 0;
             r.initial = g->initial;
             r.initial_size = held ? g->size : g->initial_size; // without a type, how much to read
+            String_Builder pointer = {0};
+            DwarfType array;
+            uint64_t address;
+            if (held && has_view(g) && read_at('r', held->addr, 8, &pointer) && as_array(g, &pointer, &array, &address))
+                r.type = array, r.where = 'a', r.address = address;
+            sb_free(pointer);
             add_row(&rows, r, g->name);
         }
         free(order);
@@ -2985,7 +3374,7 @@ static void variables(const char *payload)
         if (r->count) {} // a part of an array: only its name
         else if (bytes.count == 0) sb_append_cstr(&value, "(cannot be read)");
         else if (r->bits) bits_value(r->bits, (const unsigned char *)bytes.items, bytes.count, &value);
-        else preview(t, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+        else preview(t, (Place){ r->where == 'i' ? 0 : r->where, r->address }, (const unsigned char *)bytes.items, bytes.count, &value, 0);
         if (r->where == 'i' && number == 0) sb_append_cstr(&value, "  (initial value)");
         sb_append_null(&value);
         if (t && !r->count) dwarf_type_name(t, type, sizeof type);
@@ -3008,6 +3397,7 @@ static void variables(const char *payload)
     }
     sb_append_cstr(&json, "]");
     send_frame("variables", json.items, json.count);
+    forget_lost();
     for (size_t i = 0; i < rows.count; i++) free(rows.items[i].name);
     free(rows.items);
     free(lines);
@@ -3234,9 +3624,18 @@ static void run_cell(const char *id, const char *code)
 #else
         ok = undo(code, &error);
 #endif
+    } else if (has_magic(code, "//%view")) {
+#ifdef __linux__
+        ok = view_lines(code, &error);
+        forget_lost();
+#else
+        ok = false;
+        sb_append_cstr(&error, "//%view reads the globals of the host process, which only Linux carries between cells");
+#endif
     } else if (has_magic(code, "//%whos")) {
 #ifdef __linux__
         ok = whos(code, &error);
+        forget_lost();
 #else
         ok = false;
         sb_append_cstr(&error, "//%whos reads the globals of the host process, which only Linux carries between cells");

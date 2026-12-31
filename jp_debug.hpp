@@ -33,7 +33,7 @@ inline JsonValue debug_answer(const Message& request, KernelProcess& kernel, con
         body.o["breakpoints"] = json_array();
         body.o["stoppedThreads"] = json_array();
         body.o["exceptionPaths"] = json_array();
-        body.o["richRendering"] = json_bool(false);
+        body.o["richRendering"] = json_bool(true); // the magnifier beside a variable
         body.o["copyToGlobals"] = json_bool(false);
     }
     else if (command == "initialize") {
@@ -46,6 +46,13 @@ inline JsonValue debug_answer(const Message& request, KernelProcess& kernel, con
         long long reference = command == "variables" ? (long long)req["arguments"]["variablesReference"].n : 0;
         success = ask_kernel(kernel, kernel_info, "variables", std::to_string(reference), answer) && !answer.empty();
         body.o["variables"] = success ? for_the_tree(parse_json(answer)) : json_array();
+    }
+    else if (command == "richInspectVariables") { // a global's Shift+Tab text; formulas are typeset
+        std::string name = req["arguments"]["variableName"].s;
+        success = ask_kernel(kernel, kernel_info, "inspect", "0\n" + name, answer);
+        if (answer.empty()) answer = "{\"text/plain\": \"only globals can be shown here, not what is inside them\"}";
+        body.o["data"] = parse_json(answer);
+        body.o["metadata"] = json_object();
     }
     else if (command == "setBreakpoints") {
         body.o["breakpoints"] = json_array();

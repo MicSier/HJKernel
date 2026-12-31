@@ -141,13 +141,45 @@ Between cells, Shift+Tab on a name shows what it is, and Tab completes the word 
 
 While a cell runs, the kernel is busy, and both wait until it ends.
 
+### Your own types: `hj_viewer` and `//%view`
+
+`hj_viewer("Type", function)` in a statement cell makes `//%whos`, Shift+Tab and the Variables panel show each value
+of that type through a function of the notebook, also inside arrays and structs. The function takes a pointer to the
+value and returns its text, typeset when it starts with `$`:
+
+```c
+static char *view_expr(const ExprIndex *e)
+{
+    char *latex = expr_to_latex(&arena, *e), *text = malloc(strlen(latex) + 3);
+    sprintf(text, "$%s$", latex);
+    return text;
+}
+```
+
+```c
+hj_viewer("ExprIndex", view_expr);
+```
+
+The type is a typedef's name or `struct Name`. The viewer runs in a copy of the process: nothing it changes or
+allocates stays, and one that crashes or takes more than 2 seconds is reported beside the plain value. It is always
+the newest library's function, so an edited viewer counts from the next statement cell. The table shows formulas up to
+1000 characters and 10 rows, and says how long a bigger one is; Shift+Tab shows more. The panel's tree shows a formula
+as LaTeX source, and the magnifier beside a global opens it typeset. `hj_viewer("ExprIndex", NULL)` ends it.
+
+`//%view xs[100]` or `//%view xs[n]`, `n` an integer global, shows the pointer `xs` as an array of that many elements
+from then on. Such lines are alone in their cell, which prints what they show; `//%view xs` ends it. A `char *` shows
+its text when there is text behind it, else its address.
+
+TinyCC writes no typedef names, so the kernel takes those of globals from their declarations; a struct's member of a
+typedef'd type has no viewer with TinyCC.
+
 ### JupyterLab's Variables panel
 
 Turn on the debugger with the bug icon in the notebook's toolbar, and open the Variables panel behind the bug icon
 in the right sidebar. It lists what `//%whos` lists, and follows each cell that ends. Rows open: a struct's members,
 an array's elements (by the hundred when there are more), and what a pointer points at, so a linked list opens
 node by node. A pointer to memory that cannot be read says so, and crashes nothing. A pointer to the first of many
-elements shows only that one, since C does not say how many there are.
+elements shows only that one, since C does not say how many there are: `//%view` does.
 
 Only the variables are there: no breakpoints and no stepping, so clicking in the margin sets none, and
 the panel's other sections are empty. JupyterLab's tree shows the type of a value it does not know from Python, so
@@ -537,6 +569,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
 | [test_inspect.py](tests/test_inspect.py) | Shift+Tab and Tab: a global's type, cell and value (or bytes, or initial value), a function's declaration, types, a macro, the link to the defining cell, nothing found, names by prefix, struct members, hj.h names, positions in code points, a kernel without the frames |
 | [test_variables.py](tests/test_variables.py) | The Variables panel's requests: the globals, structs, arrays, long arrays, pointers, a list, bit-fields, bad pointers, initial values, numbers from before a cell, waiting for a cell, the requests JupyterLab starts with, a host process that is gone |
+| [test_viewers.py](tests/test_viewers.py) | `hj_viewer()`: everywhere a value shows, typeset, the newest function and globals, structs, a viewer that crashes, hangs or says too much, a failing cell; `//%view`; `char *` as text |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |

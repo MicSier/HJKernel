@@ -48,10 +48,14 @@
 //
 // stdout is line-buffered, so the notebook sees each line while the cell is still running. Interrupts
 // (SIGINT) are ignored except while a cell runs.
+//
+// read and view tell ckernel about the globals between cells: read copies bytes out (read_memory()), view calls a
+// notebook function on a value in a copy of the host (view()), so that nothing it does stays.
 #define _GNU_SOURCE // dladdr
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -73,6 +77,7 @@
 // Shared by all host processes: the process that is the host, and the checkpoints, the newest last.
 static struct { pid_t host, checkpoints[KEEP + 1]; int count; } *chain;
 static char *current; // load address of the library loaded last, which holds the globals' values
+static void *current_lib; // its handle
 static pid_t dropped; // the checkpoint commit() ended, 0 if none
 // What the copy that ran a test tells the host (shared memory).
 static struct { int returned, result; double load_ms, run_ms; char error[1024]; } *report;
@@ -237,6 +242,7 @@ static void run(char *payload)
         copies += k;
     }
     current = base;
+    current_lib = lib;
 
     signal(SIGINT, SIG_DFL);
     int result = cell();
@@ -410,7 +416,20 @@ static void keep(char *name)
     answer("ok", "");
 }
 
-// "<r|a> <address> <size>" lines, addresses in hex: r relative to the library holding the globals, a absolute.
+static void answer_ok(const char *payload, size_t size) // of any size, unlike answer()
+{
+    char header[64];
+    int h = snprintf(header, sizeof header, "ok %zu\n", size);
+    if (write(ANSWERS, header, (size_t)h) != h) exit(1);
+    for (size_t done = 0; done < size;) {
+        ssize_t n = write(ANSWERS, payload + done, size - done);
+        if (n <= 0) exit(1);
+        done += (size_t)n;
+    }
+}
+
+// "<r|a|s> <address> <size>" lines, addresses in hex: r relative to the library holding the globals, a absolute,
+// s absolute too, but for a string: as many of the bytes as there are to read.
 // Answers a line per request, the bytes in hex, or "-" where they cannot be read: nothing here can crash on a
 // bad address, since the bytes come through the kernel (process_vm_readv) rather than a pointer.
 static void read_memory(char *payload)
@@ -423,10 +442,14 @@ static void read_memory(char *payload)
         unsigned char *bytes = malloc(size ? size : 1);
         bool ok = bytes && (kind == 'a' || current);
 #ifdef __linux__
-        struct iovec local = { bytes, size }, remote = { kind == 'r' ? current + address : (char *)address, size };
-        ok = ok && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
+        char *from = kind == 'r' ? current + address : (char *)address;
+        size_t page = 4096 - (size_t)from % 4096, first = size < page ? size : page; // a string may end its last page
+        struct iovec local = { bytes, size }, remote[2] = { { from, first }, { from + first, size - first } };
+        ssize_t got = ok ? process_vm_readv(getpid(), &local, 1, remote, size > first ? 2 : 1, 0) : -1;
+        if (kind == 's' && got > 0) size = (size_t)got;
+        ok = got == (ssize_t)size;
 #else
-        ok = ok && kind == 'r';
+        ok = ok && kind == 'r'; // no safe way to read elsewhere
         if (ok) memcpy(bytes, current + address, size);
 #endif
         if (used + 2 * size + 3 > capacity) {
@@ -439,10 +462,125 @@ static void read_memory(char *payload)
         frame[used++] = '\n';
         free(bytes);
     }
-    char header[64];
-    int h = snprintf(header, sizeof header, "ok %zu\n", used);
-    if (write(ANSWERS, header, (size_t)h) != h || (used && write(ANSWERS, frame, used) != (ssize_t)used)) exit(1);
+    answer_ok(frame, used);
     free(frame);
+}
+
+// The copy of the host that calls viewers: kept from one view to the next, until any command that is not a view
+// or a read. ask: function and value addresses to it; tell: the texts back.
+static struct { pid_t pid; int ask, tell; } viewer;
+
+static void end_viewer(void)
+{
+    if (!viewer.pid) return;
+    kill(viewer.pid, SIGKILL);
+    close(viewer.ask);
+    close(viewer.tell);
+    while (waitpid(viewer.pid, NULL, 0) < 0 && errno == EINTR) {}
+    viewer.pid = 0;
+}
+
+static bool start_viewer(void)
+{
+    int ask[2], tell[2];
+    if (pipe2(ask, O_CLOEXEC) != 0) return false;
+    if (pipe2(tell, O_CLOEXEC) != 0) {
+        close(ask[0]), close(ask[1]);
+        return false;
+    }
+    viewer.pid = fork();
+    if (viewer.pid == 0) {
+        void *call[2];
+        int null = open("/dev/null", O_RDWR);
+        dup2(null, 0), dup2(null, 1), dup2(null, 2);
+        close(ask[1]), close(tell[0]);
+        close(COMMANDS), close(ANSWERS);
+        setenv("HJ_QUIET", "1", 1);
+        signal(SIGINT, SIG_DFL);
+        while (read(ask[0], call, sizeof call) == sizeof call) {
+            const char *text = ((const char *(*)(const void *))call[0])(call[1]);
+            size_t size = text ? strlen(text) : 0;
+            if (write(tell[1], &size, sizeof size) != sizeof size) break;
+            for (size_t done = 0; done < size;) {
+                ssize_t n = write(tell[1], text + done, size - done);
+                if (n <= 0) _exit(0);
+                done += (size_t)n;
+            }
+        }
+        _exit(0);
+    }
+    close(ask[0]), close(tell[1]);
+    viewer.ask = ask[1], viewer.tell = tell[0];
+    if (viewer.pid > 0) return true;
+    close(ask[1]), close(tell[0]);
+    viewer.pid = 0;
+    return false;
+}
+
+// Reads size bytes that the viewer sends within VIEW_MS; false when it ends or takes longer.
+#define VIEW_MS 2000
+static bool from_viewer(void *to, size_t size, double until)
+{
+    for (size_t done = 0; done < size;) {
+        struct pollfd p = { viewer.tell, POLLIN, 0 };
+        double left = until - now_ms();
+        if (left <= 0 || poll(&p, 1, (int)left + 1) <= 0) return false;
+        ssize_t n = read(viewer.tell, (char *)to + done, size - done);
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+// "<function address, or 0> <function> <r|a> <address>": the text the notebook function makes of the value there.
+// By name it is the current library's, which ckernel exports as a pointer hj__viewer_<function>: a static function
+// is not visible, and one in an older library would see that library's globals.
+static void view(char *payload)
+{
+    char name[128], symbol[160], kind;
+    size_t function, address, size;
+    if (sscanf(payload, "%zx %127s %c %zx", &function, name, &kind, &address) != 4) {
+        answer("error", "hjhost: malformed view command");
+        return;
+    }
+    snprintf(symbol, sizeof symbol, "hj__viewer_%s", name);
+    if (!function && current_lib) {
+        void *const *pointer = (void *const *)dlsym(current_lib, symbol);
+        function = (size_t)(pointer ? *pointer : dlsym(current_lib, name));
+    }
+    if (!function) {
+        answer("error", "not in the library loaded last");
+        return;
+    }
+    if (threads() > 1 && !viewer.pid) {
+        answer("error", "the host has more than one thread");
+        return;
+    }
+    if (!viewer.pid && !start_viewer()) {
+        answer("error", "fork failed (%s)", strerror(errno));
+        return;
+    }
+    void *call[2] = { (void *)function, kind == 'r' ? current + address : (char *)address };
+    double until = now_ms() + VIEW_MS;
+    signal(SIGPIPE, SIG_IGN);
+    bool ok = write(viewer.ask, call, sizeof call) == sizeof call && from_viewer(&size, sizeof size, until);
+    signal(SIGPIPE, SIG_DFL);
+    char *text = ok && size <= 1 << 24 ? malloc(size + 1) : NULL;
+    if (text && from_viewer(text, size, until)) {
+        if (size) answer_ok(text, size);
+        else answer("error", "returned no text");
+    } else if (now_ms() >= until) {
+        answer("error", "took more than %d s", VIEW_MS / 1000);
+        end_viewer();
+    } else {
+        int status = 0;
+        if (waitpid(viewer.pid, &status, WNOHANG) != viewer.pid) kill(viewer.pid, SIGKILL), waitpid(viewer.pid, &status, 0);
+        close(viewer.ask), close(viewer.tell);
+        viewer.pid = 0;
+        if (WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL) answer("error", "ended by signal %d (%s)", WTERMSIG(status), strsignal(WTERMSIG(status)));
+        else answer("error", "ended without an answer");
+    }
+    free(text);
 }
 
 static void use(char *libraries)
@@ -468,14 +606,17 @@ int main(void)
 
     char tag[32], *payload;
     while ((payload = read_command(COMMANDS, tag))) {
+        if (strcmp(tag, "view") != 0 && strcmp(tag, "read") != 0) end_viewer();
         if (strcmp(tag, "run") == 0) run(payload);
         else if (strcmp(tag, "use") == 0) use(payload);
         else if (strcmp(tag, "test") == 0) test(payload);
         else if (strcmp(tag, "keep") == 0) keep(payload);
         else if (strcmp(tag, "read") == 0) read_memory(payload);
+        else if (strcmp(tag, "view") == 0) view(payload);
         else if (strcmp(tag, "undo") == 0 && chain->count == 0) answer("error", "nothing to undo");
         else if (strcmp(tag, "undo") == 0) _exit(0); // the newest checkpoint takes over and answers
         free(payload);
     }
+    end_viewer();
     return 0; // ckernel closed the commands pipe
 }
