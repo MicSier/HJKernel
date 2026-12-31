@@ -24,7 +24,7 @@
 std::atomic<bool> interrupted{ false };
 
 // The control channel has its own thread so that interrupts work while a cell is running.
-void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& language_info, const std::string& key) {
+void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValue& kernel_info, const std::string& key) {
     while (true) {
         Message req;
         if (!recv_message(control, req)) continue;
@@ -46,7 +46,7 @@ void serve_control(zmq::socket_t& control, KernelProcess& kernel, const JsonValu
             quit(0);
         }
         else if (msg_type == "kernel_info_request") {
-            send_kernel_info_reply(control, req, language_info, key);
+            send_kernel_info_reply(control, req, kernel_info, key);
         }
     }
 }
@@ -79,8 +79,12 @@ int main(int argc, char* argv[]) {
         std::cerr << "Kernel '" << argv[2] << "' did not start (expected an info frame first).\n";
         return 1;
     }
-    JsonValue language_info = parse_json(info);
-    if (language_info["language_info"].type == JsonValue::Object) language_info = JsonValue(language_info["language_info"]);
+    JsonValue kernel_info = parse_json(info); // {"language_info": ..., "implementation_version": ...} from here on
+    if (kernel_info["language_info"].type != JsonValue::Object) {
+        JsonValue wrapped = json_object();
+        wrapped.o["language_info"] = kernel_info;
+        kernel_info = wrapped;
+    }
 
     JsonValue conn = parse_json(conn_json);
     std::string key = conn["key"].s;
@@ -100,7 +104,7 @@ int main(int argc, char* argv[]) {
     zmq::socket_t hb(ctx, zmq::socket_type::rep);
     hb.bind(addr("hb_port"));
 
-    std::thread(serve_control, std::ref(control), std::ref(kernel), std::cref(language_info), std::cref(key)).detach();
+    std::thread(serve_control, std::ref(control), std::ref(kernel), std::cref(kernel_info), std::cref(key)).detach();
     std::thread(serve_heartbeat, std::ref(hb)).detach();
 
     size_t exec_counter = 0;
@@ -138,7 +142,7 @@ int main(int argc, char* argv[]) {
         send_status(iopub, req, "busy", key);
 
         if (msg_type == "kernel_info_request") {
-            send_kernel_info_reply(shell, req, language_info, key);
+            send_kernel_info_reply(shell, req, kernel_info, key);
         }
         else if (msg_type == "history_request") {
             handle_history_request(shell, req, key);

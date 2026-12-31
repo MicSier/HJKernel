@@ -17,7 +17,7 @@ Every message, in both directions, is a frame: a header line `<tag> <length>\n` 
 
 | direction        | tag      | payload                                                                 |
 |------------------|----------|-------------------------------------------------------------------------|
-| kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}`, or `{"language_info": {...}, "frames": ["display"]}` |
+| kernel -> bridge | `info`   | sent once at start: JSON `language_info`, e.g. `{"name":"c","file_extension":".c","mimetype":"text/x-csrc"}`, or `{"language_info": {...}, "frames": ["display"], "implementation_version": "..."}`; the bridge reports `implementation_version` in Jupyter's `kernel_info_reply` |
 | bridge -> kernel | `cell`   | optional, right before `exec`: id of the notebook cell (when the frontend sends one) |
 | bridge -> kernel | `count`  | optional, right before `exec`: Jupyter's execution count of the cell, the `3` of `In [3]` (when it has one) |
 | bridge -> kernel | `exec`   | code of the cell to run                                                  |
@@ -318,7 +318,8 @@ python tools/hj_test.py rsrg_ising.ipynb           # one or more notebooks
 runs each notebook headless through the installed kernel, as Restart Kernel and Run All Cells would. Its
 test cells must pass, as their tables say after any redraw, and every other cell must give its stored output,
 apart from execution counts and the times `//%time` and `//%repeat:` print. It prints a line per notebook and
-the failed tests and differing cells with a diff, and exits with 1 if there are any.
+the failed tests and differing cells with a diff, and exits with 1 if there are any. Its first line names the
+kernel build that ran them (`kernel 1a2b3c4d5e6f (main)`, see `//%version`), so a CI log shows it.
 [tools/notebook-ci.yml](tools/notebook-ci.yml) is a GitHub Actions workflow that builds HJKernel and runs it;
 copy it to a notebook repository's `.github/workflows/` and list the notebooks in its last step.
 ### Result tables: `hj_table_*`
@@ -404,6 +405,23 @@ Checks reach the kernel through the display pipe, as `check` items that the kern
 and does not acknowledge, so a check costs about as much as a `write()`. In an application, a failed
 check prints its file, line and values to stderr, and one that passes prints nothing.
 
+### Which build runs a notebook: `//%version`
+
+`./nob` compiles git's facts into `ckernel` and the bridge: the commit, the branch, whether files had uncommitted
+changes, the clone it was built in and that clone's remote. A cell holding only `//%version` prints them and
+compares the build with main of that remote (`git ls-remote`), so that a notebook from another project does not
+run on a development build without anyone knowing:
+
+```
+HJKernel 1a2b3c4d5e6f (whos), built in /home/m/repos/HJKernel
+This is a development build: 2 commits that main of https://github.com/MicSier/HJKernel does not have (main is 9f8e7d6c5b4a).
+```
+
+The other answers: the latest main; so many commits behind main, or main having commits the clone has not fetched
+(both with "Update with: git pull && ./nob"); no answer from the remote; and a note when the files had
+uncommitted changes. Jupyter's `kernel_info` reply carries the same version (`implementation_version`, and the
+banner a console shows).
+
 ## Building
 
 HJNKernel depends on [libzmq](https://github.com/zeromq/libzmq) and the header-only [cppzmq](https://github.com/zeromq/cppzmq).
@@ -480,6 +498,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
+| [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |

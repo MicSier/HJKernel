@@ -61,14 +61,22 @@ def test_result(cell):
 
 
 def check(path, kernel, timeout):
-    """Runs one notebook; returns (its line, the problems: (title, details) each)."""
+    """Runs one notebook; returns (its line, the problems: (title, details) each, the kernel's version)."""
     nb = nbformat.read(path, as_version=4)
     code = [c for c in nb.cells if c.cell_type == "code"]
     stored = [output_text(c.outputs) for c in code]
     has_stored = any(c.outputs or c.get("execution_count") for c in code)
     name = kernel or nb.metadata.get("kernelspec", {}).get("name", "c")
-    NotebookClient(nb, kernel_name=name, timeout=timeout, allow_errors=True,
-                   resources={"metadata": {"path": os.path.dirname(os.path.abspath(path))}}).execute()
+    version = []
+    client = NotebookClient(nb, kernel_name=name, timeout=timeout, allow_errors=True,
+                            resources={"metadata": {"path": os.path.dirname(os.path.abspath(path))}})
+
+    async def ask_version(**_):  # which build runs the notebook: kernel_info's implementation_version
+        reply = await client.kc.kernel_info(reply=True)
+        version.append(reply["content"].get("implementation_version", "unknown"))
+
+    client.on_notebook_start = ask_version
+    client.execute()
 
     problems, tests, passed, compared = [], 0, 0, 0
     for i, cell in enumerate(code):
@@ -92,7 +100,7 @@ def check(path, kernel, timeout):
         line += f", {same} of {compared} other cells as stored"
     else:
         line += ", no stored outputs to compare"
-    return line, problems
+    return line, problems, version[0] if version else "unknown"
 
 
 def main():
@@ -101,9 +109,12 @@ def main():
     parser.add_argument("--kernel", help="kernel name (default: each notebook's kernelspec, else c)")
     parser.add_argument("--timeout", type=int, default=600, help="seconds a cell may take (default 600)")
     args = parser.parse_args()
-    bad = 0
+    bad, shown = 0, None
     for path in args.notebooks:
-        line, problems = check(path, args.kernel, args.timeout)
+        line, problems, version = check(path, args.kernel, args.timeout)
+        if version != shown:  # once, unless a notebook ran on another kernel
+            print(f"kernel {version}")
+            shown = version
         print(line)
         for title, details in problems:
             print(f"  {title}")

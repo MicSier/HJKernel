@@ -1317,6 +1317,24 @@ static void reset_globals_of(const char *id)
 }
 #endif
 
+// Which HJKernel this is, from ./nob (see version_flags() in nob.c): "" when built some other way.
+#ifndef HJ_COMMIT
+#  define HJ_COMMIT ""
+#  define HJ_CHANGED ""
+#  define HJ_BRANCH ""
+#  define HJ_SOURCE ""
+#  define HJ_REMOTE "https://github.com/MicSier/HJKernel"
+#endif
+
+// This build as "1a2b3c4d5e6f (main)", with "+changes" when its files differed from that commit.
+static const char *build_version(void)
+{
+    static char version[160];
+    if (!HJ_COMMIT[0]) return "unknown (not built by ./nob in a git clone)";
+    snprintf(version, sizeof version, "%.12s%s (%s)", HJ_COMMIT, HJ_CHANGED[0] ? "+changes" : "", HJ_BRANCH);
+    return version;
+}
+
 #ifndef _WIN32
 // Names a statement cell in messages: its first line of code, e.g. `counter++;`.
 static char *cell_label(const char *code)
@@ -1554,6 +1572,90 @@ static void host_keep(const char *name)
     }
     sb_free(payload);
 }
+
+#ifndef _WIN32
+// The first line of a shell command's output, or "" (timeout: it gives up on a network that does not answer).
+static const char *first_line(const char *command)
+{
+    static char line[4096];
+    FILE *f = popen(temp_sprintf("GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' timeout 20 %s 2>/dev/null </dev/null",
+                                 command), "r");
+    line[0] = '\0';
+    if (f && !fgets(line, sizeof line, f)) line[0] = '\0';
+    if (f) pclose(f);
+    line[strcspn(line, "\r\n")] = '\0';
+    return line;
+}
+
+// s in single quotes for the shell.
+static const char *quoted(const char *s)
+{
+    String_Builder sb = {0};
+    da_append(&sb, '\'');
+    for (; *s; s++) {
+        if (*s == '\'') sb_append_cstr(&sb, "'\\''");
+        else da_append(&sb, *s);
+    }
+    da_append(&sb, '\'');
+    sb_append_null(&sb);
+    const char *q = temp_sprintf("%s", sb.items);
+    sb_free(sb);
+    return q;
+}
+
+// The remote as shown: without a user name or token ("https://token@github.com/..." -> "https://github.com/...").
+static const char *shown_remote(void)
+{
+    const char *scheme = strstr(HJ_REMOTE, "://"), *at = scheme ? strchr(scheme + 3, '@') : NULL;
+    const char *slash = scheme ? strchr(scheme + 3, '/') : NULL;
+    if (!at || (slash && slash < at)) return HJ_REMOTE;
+    return temp_sprintf("%.*s%s", (int)(scheme + 3 - HJ_REMOTE), HJ_REMOTE, at + 1);
+}
+
+// "//%version": which HJKernel runs this notebook, and how it stands to main on GitHub (git ls-remote), so that
+// a notebook from another project is not run by a development build without knowing it.
+static bool version(const char *code, String_Builder *error)
+{
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_eq(line, sv_from_cstr("//%version")) || sv_trim(rest).count > 0) {
+        sb_append_cstr(error, "//%version must be alone in its cell");
+        return false;
+    }
+    String_Builder out = {0};
+    sb_appendf(&out, "HJKernel %s%s%s\n", build_version(), HJ_SOURCE[0] ? ", built in " : "", HJ_SOURCE);
+    if (HJ_COMMIT[0]) {
+        char main_commit[64] = "";
+        sscanf(first_line(temp_sprintf("git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=10 ls-remote %s refs/heads/main",
+                                       quoted(HJ_REMOTE))), "%63[0-9a-f]", main_commit);
+        const char *git = temp_sprintf("git -C %s", quoted(HJ_SOURCE));
+        bool known = strcmp(first_line(temp_sprintf("%s cat-file -t %s", git, main_commit)), "commit") == 0;
+        long behind = known ? atol(first_line(temp_sprintf("%s rev-list --count %s..%s", git, HJ_COMMIT, main_commit))) : 0;
+        long ahead = known ? atol(first_line(temp_sprintf("%s rev-list --count %s..%s", git, main_commit, HJ_COMMIT))) : 0;
+        if (!main_commit[0]) {
+            sb_appendf(&out, "Could not reach %s to compare this build with its main.\n", shown_remote());
+        } else if (strcmp(main_commit, HJ_COMMIT) == 0) {
+            sb_appendf(&out, "This is the latest main of %s.\n", shown_remote());
+        } else if (!known) {
+            sb_appendf(&out, "Main of %s is %.12s, which this clone has not fetched: this build is older than main.\n"
+                             "Update with: git pull && ./nob\n", shown_remote(), main_commit);
+        } else if (ahead == 0) {
+            sb_appendf(&out, "This build is %ld commit%s behind main of %s (%.12s).\nUpdate with: git pull && ./nob\n",
+                       behind, behind == 1 ? "" : "s", shown_remote(), main_commit);
+        } else {
+            sb_appendf(&out, "This is a development build: %ld commit%s that main of %s does not have", ahead,
+                       ahead == 1 ? "" : "s", shown_remote());
+            if (behind > 0) sb_appendf(&out, ", and %ld commit%s behind it", behind, behind == 1 ? "" : "s");
+            sb_appendf(&out, " (main is %.12s).\n", main_commit);
+        }
+        if (HJ_CHANGED[0]) sb_append_cstr(&out, "Its files had changes not committed, so no commit describes it exactly.\n");
+    }
+    sb_append_null(&out);
+    send_text("stdout", out.items);
+    sb_free(out);
+    return true;
+}
+#endif
 
 // "//%undo": the host's newest checkpoint takes over, so the workspace is as before the last statement cell.
 static bool undo(const char *code, String_Builder *error)
@@ -2505,7 +2607,14 @@ static void run_cell(const char *id, const char *code)
     add_uses(&build_uses, &others);
     add_uses(&build_uses, &cell_uses);
 
-    if (has_magic(code, "//%undo")) {
+    if (has_magic(code, "//%version")) {
+#ifdef _WIN32
+        send_text("stdout", temp_sprintf("HJKernel %s\n", build_version()));
+        ok = !(void)code;
+#else
+        ok = version(code, &error);
+#endif
+    } else if (has_magic(code, "//%undo")) {
 #ifdef _WIN32
         ok = false;
         sb_append_cstr(&error, "//%undo needs the host process, which Windows does not have yet");
@@ -2715,9 +2824,9 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof(dir), "%s/ckernel-%d", tmp, pid);
     if (!mkdir_if_not_exists(dir)) return 1;
 
-    const char *info = "{\"language_info\": {\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\","
-                       "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"]}";
-    send_text("info", info);
+    send_text("info", temp_sprintf("{\"language_info\": {\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\","
+                                   "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"], \"implementation_version\": \"%s\"}",
+                                   build_version()));
 
     char tag[32], *payload, *cell_id = NULL;
     while ((payload = recv_frame(tag))) {
