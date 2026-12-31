@@ -1,4 +1,5 @@
 """The bridge speaks Jupyter's protocol for any kernel: here the echo kernel, and the C kernel's basics."""
+import sys
 import os
 import signal
 import time
@@ -20,7 +21,7 @@ def test_kernel_info_reply_has_the_fields_jupyter_needs(c_kernel):
     assert content["implementation_version"]
     assert content["banner"]
     assert content["help_links"] == []
-    assert content["debugger"] is False
+    assert content["debugger"] is (sys.platform == "linux")  # the Variables panel
     language = content["language_info"]
     assert (language["name"], language["mimetype"], language["file_extension"]) == ("c", "text/x-csrc", ".c")
 
