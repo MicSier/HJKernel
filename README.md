@@ -124,10 +124,16 @@ Without debug information (TinyCC 0.9.27) the table has no types and shows each 
 Between cells, Shift+Tab on a name shows what it is, and Tab completes the word before the cursor:
 
 - **Shift+Tab** on a global shows its type, size, defining cell and value, as `//%whos` would
-  (`ball: struct Body, 16 bytes, defined in In[2]` and `{x = 5.5254, v = -1.772}`). On a function of the
-  definitions it shows the declaration (`double step(double dt)`), and on a macro its `#define`. hj.h's functions
-  are included once a definition includes hj.h.
-- **Tab** offers, from the word typed so far: the globals, the functions and macros of the definitions (and of
+  (`ball: struct Body, 16 bytes, defined in In[2], line 3` and `{x = 5.5254, v = -1.772}`). On a function of the
+  definitions it shows the declaration (`double step(double dt)`), on a struct, union, enum, typedef or enum
+  constant the source of the type, and on a macro its `#define`. hj.h's names are included once a definition
+  includes hj.h.
+- **Go to the definition:** in JupyterLab, the place in that tooltip (`In[2], line 3`) is a link that selects the
+  defining cell and scrolls to it. Escape or a click elsewhere closes the tooltip. The link needs the notebook's
+  file name, which the kernel learns when it starts: after renaming a notebook, restart its kernel. A global's
+  cell comes from debug information, so TinyCC 0.9.27 gives no link for globals, only for functions, types and
+  macros.
+- **Tab** offers, from the word typed so far: the globals, the functions, types and macros of the definitions (and of
   hj.h, when a definition includes it), C's keywords and the words already in the cell. After `ball.` or `aim->`
   it offers the members of that global's struct, which needs debug information.
 
@@ -513,7 +519,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_cells.py](tests/test_cells.py) | Kinds of cells and magics |
 | [test_cell_rules.py](tests/test_cell_rules.py) | A table of 46 cells and the kind each must be (one kernel per compiler) |
 | [test_cell_globals.py](tests/test_cell_globals.py) | A statement cell's declarations as globals: every kind, initializers assigned at each run, clashes between cells and with definitions, what stays local, enums and `#define`s that go along, a cell that does not use them (gcc and clang, with and without `-O2`), a crash, `//%whos`, tests of a named cell |
-| [test_inspect.py](tests/test_inspect.py) | Shift+Tab and Tab: a global's type, cell and value (or bytes, or initial value), a function's declaration, a macro, nothing found, names by prefix, struct members, hj.h names, positions in code points, a kernel without the frames |
+| [test_inspect.py](tests/test_inspect.py) | Shift+Tab and Tab: a global's type, cell and value (or bytes, or initial value), a function's declaration, types, a macro, the link to the defining cell, nothing found, names by prefix, struct members, hj.h names, positions in code points, a kernel without the frames |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
