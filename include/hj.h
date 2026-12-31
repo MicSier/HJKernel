@@ -131,6 +131,12 @@ void hj_sweep_begin(void);
     for (int hj__once = hj__sweep_input(__VA_ARGS__); hj__once; hj__once = 0) if (setjmp(hj__sweep_jump) == 0)
 #define hj_sweep_end() hj__sweep_end(__FILE__, __LINE__)
 
+// //%whos, Shift+Tab and the Variables panel show each value of a type through fn: char *fn(const T *value), a
+// function of the notebook that returns its text, typeset when it starts with "$". type is a typedef's name or
+// "struct Name". They call it in a copy of the process, so nothing it does stays. NULL for fn: no viewer again.
+#define hj_viewer(type, fn) hj__viewer(type, #fn, (const void *)(fn))
+void hj__viewer(const char *type, const char *name, const void *fn);
+
 // For the contracts' and sweeps' macros.
 extern jmp_buf hj__sweep_jump;
 void hj__violated(const char *file, int line, const char *contract, int precondition);
@@ -493,6 +499,22 @@ static int hj__record(const char *file, int line, const char *check, const char 
 #endif
     if (!passed) fprintf(stderr, "%s:%d: check failed: %s%s%s\n", file, line, check, *values ? ": " : "", values);
     return passed;
+}
+
+// To the kernel as "viewer <length> -\n<type>\n<name>\n<address>"; it does nothing elsewhere.
+void hj__viewer(const char *type, const char *name, const void *fn)
+{
+#ifndef _WIN32
+    int display = -1, ack = -1;
+    char payload[512], frame[600];
+    const char *fds = getenv("HJ_DISPLAY");
+    if (getenv("HJ_QUIET") || !fds || sscanf(fds, "%d %d", &display, &ack) != 2) return;
+    snprintf(payload, sizeof payload, "%s\n%s\n%zx", type, name, (size_t)fn);
+    snprintf(frame, sizeof frame, "viewer %zu -\n%s", strlen(payload), payload);
+    hj__write_all(display, frame, strlen(frame));
+#else
+    (void)type, (void)name, (void)fn;
+#endif
 }
 
 int hj__check(const char *file, int line, const char *cond, int passed) { return hj__record(file, line, cond, "", passed); }

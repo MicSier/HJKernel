@@ -62,7 +62,7 @@ def test_table_has_type_size_cell_and_value(kernel, compiler, typed):
         "grid": ["int [3][2]", "24", where, "{{1, 2}, {3, 4}, {0, 0}}"],
         "name": ["char [16]", "16", where, '"ball"'],
         "color": ["enum Color", "4", where, "GREEN"],
-        "n": ["unsigned long" if compiler == "tcc" else "Count", "8", where, "7"],  # TinyCC keeps no typedef names
+        "n": ["Count", "8", where, "7"],  # TinyCC keeps no typedef names: the kernel reads it in the source
         "r": ["double", "8", where, "0.25"],
         static: ["int", "4", where, "1"],
         "flags": ["struct Flags", "4", where, "{a = 1, b = 5}"],
@@ -118,3 +118,11 @@ def test_a_statement_cells_statics_are_not_listed(kernel, typed):
     kernel.ok("int kept = 1;", "kept")
     kernel.ok("static int mine = 5; kept += mine;")
     assert [r[0] for r in whos(kernel.ok("//%whos"))] == ["kept"]
+
+
+def test_no_note_when_all_is_loaded(kernel):
+    kernel.ok("int counter;", "defs")
+    kernel.ok("counter++;", "run")
+    assert kernel.ok("//%whos").stderr == ""
+    kernel.ok("counter++;", "again")
+    assert kernel.ok("//%whos").stderr == ""
