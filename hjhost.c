@@ -244,6 +244,7 @@ static void run(char *payload)
     current = base;
     current_lib = lib;
 
+    answer("running", "%d %zx", (int)getpid(), (size_t)base); // not the answer yet: for //%watch:
     signal(SIGINT, SIG_DFL);
     int result = cell();
     signal(SIGINT, SIG_IGN);

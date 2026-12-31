@@ -173,6 +173,22 @@ its text when there is text behind it, else its address.
 TinyCC writes no typedef names, so the kernel takes those of globals from their declarations; a struct's member of a
 typedef'd type has no viewer with TinyCC.
 
+### While a cell runs: `//%watch:`
+
+`//%watch: counter xs` in a statement cell shows those globals under it while it runs, redrawn in place up to four
+times a second as they change, and at the end the values the cell left:
+
+```c
+//%watch: step error
+for (step = 0; step < 1000000 && error > 1e-12; step++) error = relax(grid);
+```
+
+The kernel reads them from outside the cell's process, so your code runs unchanged. After a crash or an interrupt the
+last values read stay, which shows how far it got. While the cell runs values are plain; viewers and the text of a
+`char *` come with the end. With `//%cflags: -O2` the compiler may keep a global in a register during a loop, and the
+watch sees it change late: declare it `volatile`. Tests and cells with `//%from:` or `//%repeat:` cannot be watched.
+Where the system forbids reading another process, only the end shows.
+
 ### JupyterLab's Variables panel
 
 Turn on the debugger with the bug icon in the notebook's toolbar, and open the Variables panel behind the bug icon
@@ -571,6 +587,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_variables.py](tests/test_variables.py) | The Variables panel's requests: the globals, structs, arrays, long arrays, pointers, a list, bit-fields, bad pointers, initial values, numbers from before a cell, waiting for a cell, the requests JupyterLab starts with, a host process that is gone |
 | [test_viewers.py](tests/test_viewers.py) | `hj_viewer()`: everywhere a value shows, typeset, the newest function and globals, structs, a viewer that crashes, hangs or says too much, a failing cell; `//%view`; `char *` as text |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
+| [test_watch.py](tests/test_watch.py) | `//%watch:`: values during a run and at its end, a cell with much output, a crash, an interrupt, a viewer, errors |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |

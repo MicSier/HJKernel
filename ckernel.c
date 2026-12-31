@@ -33,7 +33,7 @@
 // include/hj.h) arrive on the display pipe; when it ends, a table of them shows under it, and a failed one
 // fails it. A test's table has a display id, so that its next run redraws it; it carries the test's name,
 // shows even without checks, and says why the test did not finish, a crash for one.
-#define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
+#define _GNU_SOURCE // realpath() and process_vm_readv(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
@@ -56,6 +56,7 @@
 #  ifdef __linux__
 #    include <elf.h>
 #    include <sys/prctl.h>
+#    include <sys/uio.h>
 #    include "dwarf.c" // globals and their types from the cells' debug information
 #  endif
 #  define NULL_DEVICE "/dev/null"
@@ -994,12 +995,21 @@ static void forward_displays(void)
     memmove(displays.items, displays.items + at, displays.count + 1); // with the NUL
 }
 
+// The names of a cell's //%watch: line, while it runs: watched is the globals of its library.
+#define WATCH_MS 250
+static const char *watch_line;       // NULL: none
+static Globals *watched;
+static int running_pid;              // the process running the cell, once it says so, and where its library is
+static size_t running_base;
+static void show_watched(void);
+
 // Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
 // returns HOST_NONE when no answer is waiting.
 static Answer host_answer(bool wait, String_Builder *payload)
 {
     struct pollfd fds[4] = { { host.out, POLLIN, 0 }, { host.err, POLLIN, 0 }, { host.answers, POLLIN, 0 }, { host.display, POLLIN, 0 } };
     bool eof = false;
+    double next_look = now_ms() + WATCH_MS;
     for (;;) {
         char tag[32] = "", *newline = answers.count > 0 ? memchr(answers.items, '\n', answers.count) : NULL;
         size_t length = 0, start = newline ? (size_t)(newline - answers.items) + 1 : 0;
@@ -1010,6 +1020,11 @@ static Answer host_answer(bool wait, String_Builder *payload)
             sb_append_null(payload);
             answers.count -= start + length;
             memmove(answers.items, answers.items + start + length, answers.count + 1); // with the NUL
+            if (strcmp(tag, "running") == 0) { // the cell starts
+                sscanf(payload->items, "%d %zx", &running_pid, &running_base);
+                continue;
+            }
+            running_pid = 0;
             forward(host.out, "stdout"); // the host flushed its output before answering
             forward(host.err, "stderr");
             forward_displays();
@@ -1020,9 +1035,16 @@ static Answer host_answer(bool wait, String_Builder *payload)
             forward(host.out, "stdout");
             forward(host.err, "stderr");
             close_host();
+            running_pid = 0;
             return HOST_GONE;
         }
-        int ready = poll(fds, 4, wait ? -1 : 0);
+        bool looks = wait && watch_line && running_pid;
+        if (looks && now_ms() >= next_look) {
+            show_watched();
+            next_look = now_ms() + WATCH_MS;
+        }
+        int ready = poll(fds, 4, !wait ? 0 : looks ? WATCH_MS : -1);
+        if (ready == 0 && looks) continue;
         if (ready == 0) return HOST_NONE;
         if (ready < 0) {
             eof = errno != EINTR;
@@ -1509,6 +1531,16 @@ static bool ensure_host(String_Builder *error)
     return load_uses(error);
 }
 
+// The next name of a //%watch: line into word, separated by blanks or commas; NULL when there is none.
+static const char *watch_word(const char *p, char word[128])
+{
+    p += strspn(p, " \t,");
+    size_t n = strcspn(p, " \t,\r\n");
+    if (*p == '\0' || n == 0) return NULL;
+    snprintf(word, 128, "%.*s", (int)n, p);
+    return p + n;
+}
+
 static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
 {
     static Globals next = {0};
@@ -1517,6 +1549,14 @@ static bool host_run(const char *library, const char *function, const char *code
     sb_appendf(&command, "%s\n%s\n", library, function);
 #ifdef __linux__
     read_globals(library, &next);
+    char word[128];
+    for (const char *p = watch_line; p && (p = watch_word(p, word));)
+        if (!find_global(&next, word)) {
+            sb_appendf(error, "//%%watch: no global is named %s (a variable in braces, a static or a const one of a cell is not a global)", word);
+            sb_free(command);
+            return false;
+        }
+    watched = &next;
     plan_copies(&workspace, &next, &command);
 #endif
     sb_append_null(&command);
@@ -2354,6 +2394,95 @@ static bool view_lines(const char *code, String_Builder *error)
     return true;
 }
 
+static char watch_display[96]; // the display id of the watch under the cell in progress, "" before it shows
+static String_Builder watch_shown = {0};
+
+// Shows the watched names' values under the cell, in place of those before; nothing when none has changed.
+static void show_watch(const char *const *names, char *const *values, const bool *typeset, size_t count)
+{
+    static size_t number = 0;
+    String_Builder plain = {0}, html = {0}, json = {0};
+    for (size_t i = 0; i < count; i++) {
+        sb_appendf(&plain, "%s = %s\n", names[i], values[i]);
+        sb_append_cstr(&html, "<div><code>");
+        append_escaped(&html, names[i], false);
+        sb_append_cstr(&html, typeset && typeset[i] ? "</code> = " : " = ");
+        append_escaped(&html, values[i], false);
+        sb_append_cstr(&html, typeset && typeset[i] ? "</div>" : "</code></div>");
+    }
+    sb_append_null(&plain);
+    sb_append_null(&html);
+    if (watch_shown.count != plain.count || memcmp(watch_shown.items, plain.items, plain.count) != 0) {
+        if (!watch_display[0])
+            snprintf(watch_display, sizeof watch_display, "hj-watch-%lx-%d-%zu", (unsigned long)time(NULL), (int)getpid(), ++number);
+        sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+        append_escaped(&json, html.items, true);
+        sb_append_cstr(&json, "\", \"text/plain\": \"");
+        append_escaped(&json, plain.items, true);
+        sb_appendf(&json, "\"}, \"metadata\": {}, \"transient\": {\"display_id\": \"%s\"}}", watch_display);
+        send_frame("display", json.items, json.count);
+        watch_shown.count = 0;
+        sb_append_buf(&watch_shown, plain.items, plain.count);
+    }
+    sb_free(plain);
+    sb_free(html);
+    sb_free(json);
+}
+
+#define WATCHES 32
+// While the cell runs: reads its process from outside, so values are plain (no viewers, no text of a char *).
+static void show_watched(void)
+{
+    static char words[WATCHES][128];
+    const char *names[WATCHES];
+    char *values[WATCHES];
+    size_t count = 0;
+    bool ok = true;
+    for (const char *p = watch_line; ok && count < WATCHES && (p = watch_word(p, words[count]));) {
+        Global *g = find_global(watched, words[count]);
+        unsigned char bytes[4096];
+        size_t size = g->size < sizeof bytes ? g->size : sizeof bytes;
+        struct iovec local = { bytes, size }, remote = { (char *)running_base + g->addr, size };
+        if (!(ok = process_vm_readv(running_pid, &local, 1, &remote, 1, 0) == (ssize_t)size)) break; // it ended, or may not be read
+        String_Builder value = {0};
+        preview(g->dtype, (Place){0}, bytes, size, &value, 0);
+        sb_append_null(&value);
+        names[count] = words[count];
+        values[count++] = value.items;
+    }
+    if (ok) show_watch(names, values, NULL, count);
+    for (size_t i = 0; i < count; i++) free(values[i]);
+}
+
+// After the cell ended well: the values it left, as //%whos shows them.
+static void show_watch_end(void)
+{
+    static char words[WATCHES][128];
+    const char *names[WATCHES];
+    char *values[WATCHES] = {0};
+    bool typeset[WATCHES] = {0};
+    size_t count = 0;
+    String_Builder ignored = {0};
+    name_typedefs(&workspace);
+    for (const char *p = watch_line; count < WATCHES && (p = watch_word(p, words[count]));) {
+        Global *g = find_global(&workspace, words[count]);
+        char **value = NULL;
+        bool *math = NULL;
+        if (g && previews(&(Globals){ .items = g, .count = 1 }, &value, &math, &ignored) && value) {
+            names[count] = words[count];
+            typeset[count] = math[0];
+            values[count++] = value[0];
+        }
+        free(value);
+        free(math);
+        if (host_lost) break;
+    }
+    show_watch(names, values, typeset, count);
+    for (size_t i = 0; i < count; i++) free(values[i]);
+    sb_free(ignored);
+    forget_lost();
+}
+
 // "//%whos": a table of the globals of the definitions (known_globals()), in notebook order, with type, size,
 // defining cell and a preview of the value.
 static bool whos(const char *code, String_Builder *error)
@@ -2447,6 +2576,24 @@ static const char *magic_word(const char *code, const char *magic_text)
         return temp_sprintf(SV_Fmt, SV_Arg(name));
     }
     return NULL;
+}
+
+// The names on the cell's //%watch: lines, or NULL when it has none. Good until the next call.
+static const char *watch_names(const char *code)
+{
+    static String_Builder names = {0};
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%watch:");
+    bool any = false;
+    names.count = 0;
+    while (rest.count > 0) {
+        String_View line = next_line(&rest);
+        if (!sv_starts_with(line, magic)) continue;
+        any = true;
+        sb_append_buf(&names, line.data + magic.count, line.count - magic.count);
+        sb_append_cstr(&names, " ");
+    }
+    sb_append_null(&names);
+    return any ? names.items : NULL;
 }
 
 static const char *cell_name(const char *code) { return magic_word(code, "//%name:"); }
@@ -3662,6 +3809,9 @@ static void run_cell(const char *id, const char *code)
     } else if (repeat && (!*repeat || *repeat_end || times < 1 || times > 100000)) {
         ok = false;
         sb_append_cstr(&error, "//%repeat: takes a count from 1 to 100000");
+    } else if ((is_test || from || repeat) && has_magic(code, "//%watch:")) {
+        ok = false;
+        sb_append_cstr(&error, "//%watch: is for a statement cell that runs in the workspace, not for a test or a cell with //%from: or //%repeat:");
 #ifdef _WIN32
     } else if (from || repeat) {
         ok = false;
@@ -3743,9 +3893,18 @@ static void run_cell(const char *id, const char *code)
             } else if (built == CELL_STATEMENT) {
                 if (name) set_named_cell(id, name, code);
                 else      remove_named_cell(named_cell_of(id));
+#ifdef __linux__
+                watch_line = watch_names(code);
+                watch_display[0] = '\0';
+                watch_shown.count = 0;
+#endif
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
                 if (ok) set_cell_globals(id, cell_decls, cell_names); // after a crash the workspace is as before the cell
+#ifdef __linux__
+                if (ok && watch_line) show_watch_end();
+                watch_line = NULL;
+#endif
                 if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
                 if (name && ok) host_keep(name);
                 else if (name)  remove_kept(name);
