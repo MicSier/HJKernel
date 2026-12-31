@@ -157,10 +157,10 @@ int main(int argc, char* argv[]) {
             handle_comm_info_request(shell, req, key);
         }
         else if (msg_type == "complete_request") {
-            handle_complete_request(shell, req, key);
+            handle_complete_request(shell, req, key, kernel, kernel_info);
         }
         else if (msg_type == "inspect_request") {
-            handle_inspect_request(shell, req, key);
+            handle_inspect_request(shell, req, key, kernel, kernel_info);
         }
         else if (msg_type == "is_complete_request") {
             handle_is_complete_request(shell, req, key);

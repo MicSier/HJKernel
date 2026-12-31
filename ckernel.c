@@ -78,6 +78,8 @@ typedef struct {
     bool twice;        // another global has the name (TinyCC writes a function's statics at file scope)
     int line;          // where it is defined in file
     struct DwarfType *dtype; // its type, in the Globals' dwarf (NULL in a copy)
+    char *initial;     // its first bytes as its library holds them before it runs (see known_globals()), or NULL
+    size_t initial_size;
 } Global;
 typedef struct {
     Global *items;
@@ -1014,6 +1016,7 @@ static void clear_globals(Globals *globals)
         free(globals->items[i].name);
         free(globals->items[i].type);
         free(globals->items[i].file);
+        free(globals->items[i].initial);
     }
     globals->count = 0;
 #ifdef __linux__
@@ -1042,6 +1045,8 @@ static Global copy_global(const Global *g)
     c.type = g->type ? copy(g->type) : NULL;
     c.file = g->file ? copy(g->file) : NULL;
     c.dtype = NULL;
+    c.initial = NULL;
+    c.initial_size = 0;
     return c;
 }
 
@@ -1204,8 +1209,8 @@ static void read_globals(const char *path, Globals *out)
         String_Builder words = {0};
         type_words(g->type, &words, 0);
         sb_append_null(&words);
-        Global x = { copy(g->function ? temp_sprintf("%s::%s", g->function, g->name) : g->name), words.items,
-                     copy(g->file ? g->file : ""), g->address, size, false, g->line, g->type };
+        Global x = { .name = copy(g->function ? temp_sprintf("%s::%s", g->function, g->name) : g->name), .type = words.items,
+                     .file = copy(g->file ? g->file : ""), .addr = g->address, .size = size, .line = g->line, .dtype = g->type };
         Global *same = find_global(out, x.name);
         if (same) {
             same->twice = true;
@@ -1944,48 +1949,60 @@ static int by_place(const void *a, const void *b)
     return strcmp(x->name, y->name);
 }
 
-// "//%whos": a table of the globals of the definitions, in notebook order, with type, size, defining cell and a
-// preview of the value. The host reads the values the workspace holds; a global that no statement cell has
-// loaded yet (its definition is newer, or was run again) shows the initial value in a library of the
-// definitions built for the table, which only needs building when the workspace's library is older.
-static bool whos(const char *code, String_Builder *error)
-{
-    String_View rest = sv_from_cstr(code), line = {0};
-    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
-    if (!sv_eq(line, sv_from_cstr("//%whos")) || sv_trim(rest).count > 0) {
-        sb_append_cstr(error, "//%whos must be alone in its cell");
-        return false;
-    }
-    bool live = host_ready() && workspace.count > 0, ok = true;
-    char *now = defs_files();
-    Globals fresh = {0}, *list = &workspace;
-    const char *src = temp_sprintf("%s/whos.c", dir), *lib = temp_sprintf("%s/whos.so", dir); // Linux only
-    String_Builder log = {0};
-    if (!live || !workspace.defs || strcmp(workspace.defs, now) != 0) { // the workspace lacks some definitions
-        build_cc = is_tcc(session_cc) && defs_need_cc("") ? "cc" : session_cc;
-        if (defs.count > 0 && write_prefix(src, "", true) && compile(src, lib, LIBRARY, &log)) read_globals(lib, &fresh);
-        else if (defs.count > 0) send_text("stderr", "note: the definitions did not build, so the table has only the globals already loaded\n");
-        if (fresh.count > 0 || !live) list = &fresh;
-    }
-    free(now);
-    sb_free(log);
-    if (list->count == 0) {
-        send_text("stdout", "no globals\n");
-        clear_globals(&fresh);
-        free(fresh.items);
-        return true;
-    }
+static Globals defined = {0}; // the globals of a library of the definitions, for known_globals(): defined.defs says which
+static bool defined_built;    // whether those definitions built
 
-    // Each row's value: from the host when the workspace holds it, as the next library would take it over.
-    Global **order = malloc(list->count * sizeof *order), **held = calloc(list->count, sizeof *held);
-    String_Builder request = {0}, answer = {0}, html = {0}, plain = {0}, json = {0}, value = {0}, bytes = {0};
+// The globals of the definitions as they are now, with their types: the workspace's when its library is as new
+// as the definitions, else those of a library of the definitions, built once for each state of them, whose
+// globals carry their initial values. NULL when there are none.
+static Globals *known_globals(void)
+{
+    bool live = host_ready() && workspace.count > 0;
+    char *now = defs_files();
+    if (live && workspace.defs && strcmp(workspace.defs, now) == 0) {
+        free(now);
+        return &workspace;
+    }
+    if (!defined.defs || strcmp(defined.defs, now) != 0) {
+        const char *src = temp_sprintf("%s/defined.c", dir), *lib = temp_sprintf("%s/defined.so", dir);
+        String_Builder log = {0}, bytes = {0};
+        clear_globals(&defined);
+        build_cc = is_tcc(session_cc) && defs_need_cc("") ? "cc" : session_cc;
+        defined_built = (defs.count > 0 || cell_globals.count > 0) && write_prefix(src, "", true) && compile(src, lib, LIBRARY, &log);
+        if (defined_built) read_globals(lib, &defined);
+        for (size_t i = 0; i < defined.count; i++) {
+            Global *g = &defined.items[i];
+            if (!file_bytes(lib, g->addr, g->size < 4096 ? g->size : 4096, &bytes)) continue;
+            g->initial = malloc(bytes.count ? bytes.count : 1);
+            memcpy(g->initial, bytes.items, bytes.count);
+            g->initial_size = bytes.count;
+        }
+        delete_file(src);
+        delete_file(lib);
+        sb_free(log);
+        sb_free(bytes);
+        defined.defs = now;
+    } else {
+        free(now);
+    }
+    if (defined.count > 0 || !live) return defined.count > 0 ? &defined : NULL;
+    return &workspace; // the definitions do not build: those loaded last
+}
+
+// The value of each global in list as a preview, in values (malloc'd, parallel to list): from the host when the
+// workspace holds the global as the next library would take it over, else its initial value, marked so.
+static bool previews(Globals *list, char ***values, String_Builder *error)
+{
+    bool live = host_ready() && workspace.count > 0, ok = true;
+    Global **held = calloc(list->count, sizeof *held);
+    char **lines = calloc(list->count, sizeof *lines);
+    String_Builder request = {0}, answer = {0}, value = {0}, bytes = {0};
     for (size_t i = 0; i < list->count; i++) {
-        Global *g = order[i] = &list->items[i], *old = live ? find_global(&workspace, g->name) : NULL;
+        Global *g = &list->items[i], *old = live ? find_global(&workspace, g->name) : NULL;
         if (old && list != &workspace && (find_global(&resets, g->name) || old->size != g->size || g->twice
                                           || (old->type && g->type && strcmp(old->type, g->type) != 0))) old = NULL;
         if ((held[i] = old)) sb_appendf(&request, "r %zx %zu\n", old->addr, old->size < 4096 ? old->size : 4096);
     }
-    char **lines = calloc(list->count, sizeof *lines);
     if (request.count > 0) {
         sb_append_null(&request);
         send_command("read", request.items);
@@ -2001,13 +2018,70 @@ static bool whos(const char *code, String_Builder *error)
             if (p) *p++ = '\0';
         }
     }
+    *values = calloc(list->count, sizeof **values);
+    for (size_t i = 0; ok && i < list->count; i++) {
+        Global *g = &list->items[i];
+        const char *hex = lines[i];
+        value.count = bytes.count = 0;
+        if (held[i] && hex && *hex != '-') {
+            for (size_t b = 0; b + 1 < strlen(hex); b += 2) {
+                unsigned char byte;
+                sscanf(hex + b, "%2hhx", &byte);
+                da_append(&bytes, (char)byte);
+            }
+            preview(g->dtype, (const unsigned char *)bytes.items, bytes.count, &value, 0);
+        } else if (held[i]) {
+            sb_append_cstr(&value, "(cannot be read)");
+        } else if (g->initial) {
+            preview(g->dtype, (const unsigned char *)g->initial, g->initial_size, &value, 0);
+            sb_append_cstr(&value, "  (initial value)");
+        } else {
+            sb_append_cstr(&value, "(not loaded yet)");
+        }
+        sb_append_null(&value);
+        (*values)[i] = copy(value.items);
+    }
+    free(held);
+    free(lines);
+    sb_free(request);
+    sb_free(answer);
+    sb_free(value);
+    sb_free(bytes);
+    return ok;
+}
+
+// "//%whos": a table of the globals of the definitions (known_globals()), in notebook order, with type, size,
+// defining cell and a preview of the value.
+static bool whos(const char *code, String_Builder *error)
+{
+    String_View rest = sv_from_cstr(code), line = {0};
+    while (line.count == 0 && rest.count > 0) line = next_line(&rest);
+    if (!sv_eq(line, sv_from_cstr("//%whos")) || sv_trim(rest).count > 0) {
+        sb_append_cstr(error, "//%whos must be alone in its cell");
+        return false;
+    }
+    Globals *list = known_globals();
+    if ((defs.count > 0 || cell_globals.count > 0) && !defined_built && list == &workspace)
+        send_text("stderr", "note: the definitions did not build, so the table has only the globals already loaded\n");
+    if (!list || list->count == 0) {
+        send_text("stdout", "no globals\n");
+        return true;
+    }
+    char **values = NULL;
+    if (!previews(list, &values, error)) {
+        free(values);
+        return false;
+    }
+    Global **order = malloc(list->count * sizeof *order);
+    for (size_t i = 0; i < list->count; i++) order[i] = &list->items[i];
     qsort(order, list->count, sizeof *order, by_place);
 
+    String_Builder html = {0}, plain = {0}, json = {0};
     sb_append_cstr(&html, "<table>\n<tr><th style=\"text-align: left\">name</th><th style=\"text-align: left\">type</th>"
                           "<th>size</th><th style=\"text-align: left\">cell</th><th style=\"text-align: left\">value</th></tr>\n");
     size_t width[4] = { 4, 4, 4, 4 };
     char type[256];
-    for (size_t k = 0; ok && k < list->count; k++) {
+    for (size_t k = 0; k < list->count; k++) {
         Global *g = order[k];
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
         else type[0] = '\0';
@@ -2016,33 +2090,13 @@ static bool whos(const char *code, String_Builder *error)
     }
     sb_appendf(&plain, "%-*s  %-*s  %*s  %-*s  value\n", (int)width[0], "name", (int)width[1], "type", (int)width[2], "size",
                (int)width[3], "cell");
-    for (size_t k = 0; ok && k < list->count; k++) {
+    for (size_t k = 0; k < list->count; k++) {
         Global *g = order[k];
-        size_t i = (size_t)(g - list->items), n = g->size < 4096 ? g->size : 4096;
-        const char *hex = lines[i];
-        value.count = 0;
-        bytes.count = 0;
-        if (held[i] && hex && *hex != '-') {
-            for (size_t b = 0; b + 1 < strlen(hex); b += 2) {
-                unsigned char byte;
-                sscanf(hex + b, "%2hhx", &byte);
-                da_append(&bytes, (char)byte);
-            }
-        }
-        if (held[i] && (!hex || *hex == '-')) {
-            sb_append_cstr(&value, "(cannot be read)");
-        } else if (held[i] || file_bytes(lib, g->addr, n, &bytes)) {
-            preview(g->dtype, (const unsigned char *)bytes.items, bytes.count, &value, 0);
-            if (!held[i]) sb_append_cstr(&value, "  (initial value)");
-        } else {
-            sb_append_cstr(&value, "(not loaded yet)");
-        }
-        sb_append_null(&value);
+        const char *value = values[g - list->items], *cell = g->file ? g->file : "";
         if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
         else type[0] = '\0';
-        const char *cell = g->file ? g->file : "";
         sb_appendf(&plain, "%-*s  %-*s  %*zu  %-*s  %s\n", (int)width[0], g->name, (int)width[1], type, (int)width[2], g->size,
-                   (int)width[3], cell, value.items);
+                   (int)width[3], cell, value);
         sb_append_cstr(&html, "<tr><td style=\"text-align: left\"><code>");
         append_escaped(&html, g->name, false);
         sb_append_cstr(&html, "</code></td><td style=\"text-align: left\"><code>");
@@ -2050,33 +2104,25 @@ static bool whos(const char *code, String_Builder *error)
         sb_appendf(&html, "</code></td><td>%zu</td><td style=\"text-align: left\">", g->size);
         append_escaped(&html, cell, false);
         sb_append_cstr(&html, "</td><td style=\"text-align: left\"><code>");
-        append_escaped(&html, value.items, false);
+        append_escaped(&html, value, false);
         sb_append_cstr(&html, "</code></td></tr>\n");
     }
-    if (ok) {
-        sb_append_cstr(&html, "</table>");
-        sb_append_null(&html);
-        sb_append_null(&plain);
-        sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
-        append_escaped(&json, html.items, true);
-        sb_append_cstr(&json, "\", \"text/plain\": \"");
-        append_escaped(&json, plain.items, true);
-        sb_append_cstr(&json, "\"}, \"metadata\": {}}");
-        send_frame("display", json.items, json.count);
-    }
+    sb_append_cstr(&html, "</table>");
+    sb_append_null(&html);
+    sb_append_null(&plain);
+    sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+    append_escaped(&json, html.items, true);
+    sb_append_cstr(&json, "\", \"text/plain\": \"");
+    append_escaped(&json, plain.items, true);
+    sb_append_cstr(&json, "\"}, \"metadata\": {}}");
+    send_frame("display", json.items, json.count);
+    for (size_t i = 0; i < list->count; i++) free(values[i]);
+    free(values);
     free(order);
-    free(held);
-    free(lines);
-    clear_globals(&fresh);
-    free(fresh.items);
-    sb_free(request);
-    sb_free(answer);
     sb_free(html);
     sb_free(plain);
     sb_free(json);
-    sb_free(value);
-    sb_free(bytes);
-    return ok;
+    return true;
 }
 #endif
 
@@ -2459,6 +2505,219 @@ static char *globalize(const char *code, const char *file, char **decls, String_
     return out.items;
 }
 
+#ifdef __linux__
+// ---- Shift+Tab and Tab: what a name is, and the names that start with what is typed ----
+
+// The byte offset of Jupyter's cursor_pos, which counts Unicode code points.
+static size_t byte_offset(const char *code, size_t points)
+{
+    size_t i = 0;
+    for (; code[i] && points > 0; points--) do i++; while ((code[i] & 0xC0) == 0x80);
+    return i;
+}
+
+static size_t code_points(const char *code, size_t bytes)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < bytes && code[i]; i++) n += (code[i] & 0xC0) != 0x80;
+    return n;
+}
+
+static bool name_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+// The functions a piece of code defines or declares at file scope ("double step(double dt)"), each as its name and
+// its declaration joined from tokens; and its #define names, with the directive as the declaration.
+typedef struct { char *name, *declaration, *file; } Declared;
+typedef struct { Declared *items; size_t count, capacity; } Declareds;
+
+static void add_declared(Declareds *out, const char *name, size_t n, const char *declaration, const char *file)
+{
+    for (size_t i = 0; i < out->count; i++) if (strlen(out->items[i].name) == n && strncmp(out->items[i].name, name, n) == 0) return;
+    Declared d = { copy(temp_sprintf("%.*s", (int)n, name)), copy(declaration), copy(file) };
+    da_append(out, d);
+}
+
+static void declared_in(const char *code, const char *file, Declareds *out)
+{
+    size_t count;
+    Token *t;
+    tokenize(code, strlen(code), &t, &count);
+    int depth = 0;
+    bool assigned = false; // the statement so far has an '=': f( is a call in an initializer
+    for (size_t first = 0, k = 0; k < count; k++) {
+        if (t[k].kind == '#') {
+            const char *d = code + t[k].start; // "#  define NAME ..."
+            size_t n = t[k].end - t[k].start, w = 1;
+            while (w < n && (d[w] == ' ' || d[w] == '\t')) w++;
+            if (n - w > 6 && strncmp(d + w, "define", 6) == 0 && (d[w + 6] == ' ' || d[w + 6] == '\t')) {
+                for (w += 6; w < n && (d[w] == ' ' || d[w] == '\t'); w++) {}
+                size_t e = w;
+                while (e < n && name_char(d[e])) e++;
+                if (e > w) add_declared(out, d + w, e - w, temp_sprintf("%.*s", (int)n, d), file);
+            }
+            first = k + 1;
+            continue;
+        }
+        if (depth == 0 && is_punct(code, &t[k], '=')) assigned = true;
+        if (depth == 0 && t[k].kind == 'w' && !assigned && k + 1 < count && is_punct(code, &t[k + 1], '(') && k > first) {
+            size_t close = k + 1;
+            for (int d = 0; close < count; close++) {
+                d += is_punct(code, &t[close], '(') - is_punct(code, &t[close], ')');
+                if (d == 0) break;
+            }
+            if (close < count && close + 1 < count && (is_punct(code, &t[close + 1], '{') || is_punct(code, &t[close + 1], ';'))) {
+                String_Builder sig = {0};
+                append_tokens(&sig, code, t, first, close + 1);
+                sb_append_null(&sig);
+                String_Builder tidy = {0}; // "double step ( double dt )" -> "double step(double dt)"
+                for (char *c = sig.items; *c; c++) {
+                    if (*c == ' ' && (c[1] == '(' || c[1] == ')' || c[1] == ',' || c[1] == '[' || c[1] == ']')) continue;
+                    if (*c == ' ' && c > sig.items && (c[-1] == '(' || c[-1] == '[')) continue;
+                    da_append(&tidy, *c);
+                }
+                sb_append_null(&tidy);
+                add_declared(out, code + t[k].start, t[k].end - t[k].start, tidy.items, file);
+                sb_free(sig);
+                sb_free(tidy);
+            }
+        }
+        if (is_punct(code, &t[k], '(') || is_punct(code, &t[k], '[') || is_punct(code, &t[k], '{')) depth++;
+        if (is_punct(code, &t[k], ')') || is_punct(code, &t[k], ']') || is_punct(code, &t[k], '}')) {
+            if (--depth <= 0 && is_punct(code, &t[k], '}')) first = k + 1, assigned = false;
+            if (depth < 0) depth = 0;
+        }
+        if (depth == 0 && is_punct(code, &t[k], ';')) first = k + 1, assigned = false;
+    }
+    free(t);
+}
+
+// What the definitions declare (declared_in() each), and hj.h's functions once a definition includes it.
+static void all_declared(Declareds *out)
+{
+    bool hj = false;
+    for (size_t i = 0; i < defs.count; i++) {
+        declared_in(defs.items[i].code, defs.items[i].file, out);
+        hj |= strstr(defs.items[i].code, "hj.h") != NULL;
+    }
+    String_Builder header = {0};
+    if (hj && read_entire_file(temp_sprintf("%s/hj.h", include_dir), &header)) {
+        sb_append_null(&header);
+        declared_in(header.items, "hj.h", out);
+    }
+    sb_free(header);
+}
+
+static void free_declared(Declareds *d)
+{
+    for (size_t i = 0; i < d->count; i++) free(d->items[i].name), free(d->items[i].declaration), free(d->items[i].file);
+    free(d->items);
+}
+
+// "<cursor_pos>\n<code>" from the bridge: the code and the byte offset of the cursor in it.
+static const char *split_request(const char *payload, size_t *cursor)
+{
+    const char *code = strchr(payload, '\n');
+    code = code ? code + 1 : payload + strlen(payload);
+    *cursor = byte_offset(code, (size_t)strtoull(payload, NULL, 10));
+    return code;
+}
+
+// Shift+Tab: answers an "inspect" frame with a MIME bundle for the name at the cursor, or an empty frame. A global:
+// its type, size, defining cell and value, read from the host as //%whos would; a function: its declaration; a
+// macro: its #define.
+static void inspect(const char *payload)
+{
+    size_t cursor, start, end;
+    const char *code = split_request(payload, &cursor);
+    for (start = cursor; start > 0 && name_char(code[start - 1]); start--) {}
+    for (end = cursor; name_char(code[end]); end++) {}
+    const char *name = temp_sprintf("%.*s", (int)(end - start), code + start);
+    String_Builder text = {0}, json = {0}, error = {0};
+    Globals *list = end > start ? known_globals() : NULL;
+    Global *g = list ? find_global(list, name) : NULL;
+    char **values = NULL;
+    if (g && previews(list, &values, &error)) {
+        char type[256] = "";
+        if (g->dtype) dwarf_type_name(g->dtype, type, sizeof type);
+        sb_appendf(&text, "%s%s%s, %zu bytes%s%s\n%s\n", name, type[0] ? ": " : "", type, g->size,
+                   g->file && g->file[0] ? ", defined in " : "", g->file ? g->file : "", values[g - list->items]);
+    } else if (end > start) {
+        Declareds declared = {0};
+        all_declared(&declared);
+        for (size_t i = 0; i < declared.count; i++)
+            if (strcmp(declared.items[i].name, name) == 0)
+                sb_appendf(&text, "%s\n(%s)\n", declared.items[i].declaration, declared.items[i].file);
+        free_declared(&declared);
+    }
+    for (size_t i = 0; values && i < list->count; i++) free(values[i]);
+    free(values);
+    if (text.count > 0) {
+        sb_append_null(&text);
+        sb_append_cstr(&json, "{\"text/plain\": \"");
+        append_escaped(&json, text.items, true);
+        sb_append_cstr(&json, "\"}");
+    }
+    send_frame("inspect", json.items ? json.items : "", json.count);
+    sb_free(text);
+    sb_free(json);
+    sb_free(error);
+}
+
+static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+// Tab: answers a "complete" frame with "<start> <end>\n" (code points) and the names that start with the word
+// before the cursor, a line each: the globals' members after "ball." or "p->", else the globals, the functions
+// and macros of the definitions (hj.h's too when they include it), C's keywords and the words of the cell.
+static void complete(const char *payload)
+{
+    static const char *const keywords[] = { "break", "case", "char", "const", "continue", "default", "double", "else",
+        "enum", "extern", "float", "for", "goto", "if", "int", "long", "return", "short", "signed", "sizeof", "static",
+        "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool", NULL };
+    size_t cursor, start;
+    const char *code = split_request(payload, &cursor);
+    for (start = cursor; start > 0 && name_char(code[start - 1]); start--) {}
+    const char *prefix = temp_sprintf("%.*s", (int)(cursor - start), code + start);
+    size_t n = strlen(prefix);
+    struct { char **items; size_t count, capacity; } names = {0};
+#define OFFER(s) do { const char *s_ = (s); if (strncmp(s_, prefix, n) == 0 && !strstr(s_, "::")) da_append(&names, copy(s_)); } while (0)
+    Globals *list = known_globals();
+    size_t before = start; // a member: "ball." or "p->" before the word
+    bool arrow = before >= 2 && code[before - 1] == '>' && code[before - 2] == '-', dot = before >= 1 && code[before - 1] == '.';
+    if (arrow || dot) {
+        size_t end = before - (arrow ? 2 : 1), from = end;
+        while (from > 0 && name_char(code[from - 1])) from--;
+        Global *g = list ? find_global(list, temp_sprintf("%.*s", (int)(end - from), code + from)) : NULL;
+        const DwarfType *t = g ? bare(g->dtype) : NULL;
+        if (t && arrow) t = t->kind == DW_POINTER ? bare(t->target) : NULL;
+        for (size_t i = 0; t && (t->kind == DW_STRUCT || t->kind == DW_UNION) && i < t->member_count; i++)
+            if (t->members[i].name) OFFER(t->members[i].name);
+    } else {
+        for (size_t i = 0; list && i < list->count; i++) OFFER(list->items[i].name);
+        Declareds declared = {0};
+        all_declared(&declared);
+        for (size_t i = 0; i < declared.count; i++) OFFER(declared.items[i].name);
+        free_declared(&declared);
+        for (size_t i = 0; keywords[i]; i++) OFFER(keywords[i]);
+        size_t count;
+        Token *t;
+        tokenize(code, strlen(code), &t, &count);
+        for (size_t i = 0; i < count; i++)
+            if (t[i].kind == 'w' && t[i].start != start) OFFER(temp_sprintf("%.*s", (int)(t[i].end - t[i].start), code + t[i].start));
+        free(t);
+    }
+#undef OFFER
+    if (names.count > 0) qsort(names.items, names.count, sizeof *names.items, by_text);
+    String_Builder answer = {0};
+    sb_appendf(&answer, "%zu %zu\n", code_points(code, start), code_points(code, cursor));
+    for (size_t i = 0; i < names.count; i++) // each once
+        if (i == 0 || strcmp(names.items[i], names.items[i - 1]) != 0) sb_appendf(&answer, "%s\n", names.items[i]);
+    for (size_t i = 0; i < names.count; i++) free(names.items[i]);
+    free(names.items);
+    send_frame("complete", answer.items, answer.count);
+    sb_free(answer);
+}
+#endif
+
 static Built build(const char *id, const char *code, bool test, const char *lib, const char *exe, String_Builder *log)
 {
     const char *src = temp_sprintf("%s/cell.c", dir);
@@ -2825,7 +3084,12 @@ int main(int argc, char **argv)
     if (!mkdir_if_not_exists(dir)) return 1;
 
     send_text("info", temp_sprintf("{\"language_info\": {\"name\":\"c\",\"mimetype\":\"text/x-csrc\",\"file_extension\":\".c\","
-                                   "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"], \"implementation_version\": \"%s\"}",
+                                   "\"pygments_lexer\":\"c\"}, \"frames\": [\"display\"%s], \"implementation_version\": \"%s\"}",
+#ifdef __linux__
+                                   ", \"inspect\", \"complete\"", // Shift+Tab and Tab, from the globals of the host
+#else
+                                   "",
+#endif
                                    build_version()));
 
     char tag[32], *payload, *cell_id = NULL;
@@ -2835,6 +3099,14 @@ int main(int argc, char **argv)
             cell_id = payload;
             continue;
         }
+#ifdef __linux__
+        if (strcmp(tag, "inspect") == 0 || strcmp(tag, "complete") == 0) {
+            if (strcmp(tag, "inspect") == 0) inspect(payload);
+            else complete(payload);
+            free(payload);
+            continue;
+        }
+#endif
         if (strcmp(tag, "count") == 0) {
             snprintf(cell_count, sizeof cell_count, "%s", payload);
             free(payload);
