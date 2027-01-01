@@ -407,6 +407,35 @@ expr_arena_init(&a);                                   // setup
 HJ_CHECK_EQ(expr_to_string(&a, one), "1");             // checks
 ```
 
+### A notebook as a C program: `hj sync`
+
+```
+build/hj sync rsrg_ising.ipynb      # writes rsrg_ising.c and prints the command that compiles it
+```
+
+The program does what the notebook does when the kernel restarts and runs all cells. The definition cells stand first,
+in notebook order, then `main()` with the statement cells one after the other, as you wrote them and without a
+scope of their own. Every cell is under a marker with its place in the notebook; Markdown cells are comments. The
+file needs HJKernel's `include/` only if the notebook includes `hj.h` or `hj_plot.h`: what they show goes to files in
+`hj_out/`. With `-DHJ_NO_MAIN` the definitions compile alone.
+
+Three things are added, each marked, and only where C would otherwise do something else than the kernel:
+
+| In the program | Why |
+| --- | --- |
+| `static/*hj*/ int n;` | the kernel makes this declaration a global, which starts at 0 |
+| `int a = 1, b = {0}/*hj*/;` | the same, next to a declaration with an initializer |
+| `{ //hj` ... `} //hj` | the cell has a name of its own (`const`, `static`, `typedef`, `int v[] = ...`) that a later cell uses for something else |
+
+`hj` writes nothing, and names the cell, where the program would differ: a `return` before the last cell, `//%undo`, a
+macro that a later definition cell defines under a name already used, or a name that two cells use differently and a scope
+cannot separate. Rename it. It also leaves a `.c` file alone that it did not write, or that you edited since.
+
+Not in the program, but in it as comments: tests, cells with `//%from:` or `//%repeat:`, `//%whos`, `//%view`, whole programs,
+and cells that do not build. Differences that remain: a cell that fails while it runs, as a failed `HJ_CHECK` does, stops
+Run All but not the program, and `cc` compiles what TinyCC compiled in the notebook. Only from `.ipynb` to `.c` so far,
+and on Linux.
+
 ### Testing notebooks in CI: `tools/hj_test.py`
 
 ```bash
@@ -613,6 +642,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
+| [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edited and foreign files left alone; damaged notebooks |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb`, `state.ipynb` and `watch.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
