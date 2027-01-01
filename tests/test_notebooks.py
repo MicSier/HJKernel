@@ -7,6 +7,8 @@ import sys
 import nbformat
 import pytest
 
+from conftest import CKERNEL
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 RG = os.path.abspath(os.environ.get("RG_DIR", os.path.join(HERE, "..", "..", "RG")))
 
@@ -98,6 +100,30 @@ def test_state_example_reproduces_its_outputs(bench, compiler):
     nb.cells = nb.cells[:next(i for i, c in enumerate(nb.cells) if c.source.startswith("## Warnings"))]
     r, _ = bench(nb, "-n", "1", compiler=compiler)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.linux
+def test_watch_example_shows_its_last_values(start, typed, compiler):
+    """watch.ipynb: how often a watch is redrawn depends on the machine, so only what each cell leaves counts.
+    Its last part needs CymCalc from RG, and is left out without it."""
+    nb = nbformat.read(os.path.join(HERE, "..", "examples", "watch.ipynb"), as_version=4)
+    last = next(i for i, c in enumerate(nb.cells) if c.source.startswith("## CymCalc"))
+    if os.path.isdir(RG):
+        nb.cells[last + 1].source = nb.cells[last + 1].source.replace("-I../../RG", "-I" + RG)
+    else:
+        nb.cells = nb.cells[:last]
+    kernel = start([CKERNEL], CC=compiler)
+    watched = 0
+    for i, cell in enumerate(c for c in nb.cells if c.cell_type == "code"):
+        ran = kernel.execute(cell.source, f"c{i}")
+        kernel.finish(ran)
+        errors = [o.evalue for o in cell.outputs if o.output_type == "error"]
+        assert [ran.evalue] == errors if errors else ran.status == "ok"
+        shown = [m["content"]["data"]["text/plain"] for m in ran.messages if m["msg_type"] in ("display_data", "update_display_data")]
+        saved = [o.data["text/plain"] for o in cell.outputs if o.output_type == "display_data"]
+        assert shown[-1:] == saved
+        watched += len(saved)
+    assert watched == (11 if os.path.isdir(RG) else 9)
 
 
 @pytest.fixture

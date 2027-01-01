@@ -33,7 +33,7 @@
 // include/hj.h) arrive on the display pipe; when it ends, a table of them shows under it, and a failed one
 // fails it. A test's table has a display id, so that its next run redraws it; it carries the test's name,
 // shows even without checks, and says why the test did not finish, a crash for one.
-#define _DEFAULT_SOURCE // realpath(), which nob.h's _POSIX_C_SOURCE alone leaves out
+#define _GNU_SOURCE // realpath() and process_vm_readv(), which nob.h's _POSIX_C_SOURCE alone leaves out
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
@@ -56,6 +56,7 @@
 #  ifdef __linux__
 #    include <elf.h>
 #    include <sys/prctl.h>
+#    include <sys/uio.h>
 #    include "dwarf.c" // globals and their types from the cells' debug information
 #  endif
 #  define NULL_DEVICE "/dev/null"
@@ -994,12 +995,21 @@ static void forward_displays(void)
     memmove(displays.items, displays.items + at, displays.count + 1); // with the NUL
 }
 
+// The names of a cell's //%watch: line, while it runs: watched is the globals of its library.
+#define WATCH_MS 250
+static const char *watch_line;       // NULL: none
+static Globals *watched;
+static int running_pid;              // the process running the cell, once it says so, and where its library is
+static size_t running_base;
+static void show_watched(void);
+
 // Forwards the host's output until its next answer, and returns that with its payload. Unless wait, it
 // returns HOST_NONE when no answer is waiting.
 static Answer host_answer(bool wait, String_Builder *payload)
 {
     struct pollfd fds[4] = { { host.out, POLLIN, 0 }, { host.err, POLLIN, 0 }, { host.answers, POLLIN, 0 }, { host.display, POLLIN, 0 } };
     bool eof = false;
+    double next_look = now_ms() + WATCH_MS;
     for (;;) {
         char tag[32] = "", *newline = answers.count > 0 ? memchr(answers.items, '\n', answers.count) : NULL;
         size_t length = 0, start = newline ? (size_t)(newline - answers.items) + 1 : 0;
@@ -1010,6 +1020,11 @@ static Answer host_answer(bool wait, String_Builder *payload)
             sb_append_null(payload);
             answers.count -= start + length;
             memmove(answers.items, answers.items + start + length, answers.count + 1); // with the NUL
+            if (strcmp(tag, "running") == 0) { // the cell starts
+                sscanf(payload->items, "%d %zx", &running_pid, &running_base);
+                continue;
+            }
+            running_pid = 0;
             forward(host.out, "stdout"); // the host flushed its output before answering
             forward(host.err, "stderr");
             forward_displays();
@@ -1020,9 +1035,16 @@ static Answer host_answer(bool wait, String_Builder *payload)
             forward(host.out, "stdout");
             forward(host.err, "stderr");
             close_host();
+            running_pid = 0;
             return HOST_GONE;
         }
-        int ready = poll(fds, 4, wait ? -1 : 0);
+        bool looks = wait && watch_line && running_pid;
+        if (looks && now_ms() >= next_look) {
+            show_watched();
+            next_look = now_ms() + WATCH_MS;
+        }
+        int ready = poll(fds, 4, !wait ? 0 : looks ? WATCH_MS : -1);
+        if (ready == 0 && looks) continue;
         if (ready == 0) return HOST_NONE;
         if (ready < 0) {
             eof = errno != EINTR;
@@ -1509,6 +1531,67 @@ static bool ensure_host(String_Builder *error)
     return load_uses(error);
 }
 
+// The next name of a //%watch: line into word, separated by blanks or commas; NULL when there is none.
+static const char *watch_word(const char *p, char word[128])
+{
+    p += strspn(p, " \t,");
+    size_t n = strcspn(p, " \t,\r\n");
+    if (*p == '\0' || n == 0) return NULL;
+    snprintf(word, 128, "%.*s", (int)n, p);
+    return p + n;
+}
+
+// A printf format for the numbers of a value ("//%watch: xi:%.15g"): flags, width and precision, then the
+// conversion. The length modifier is the kernel's to choose, from the number's type.
+typedef struct { char flags[16], conversion; } Format;
+
+static const Format *number_format; // of the preview being made; NULL: the usual one
+
+static bool format_is_integer(const Format *f) { return strchr("diuxXo", f->conversion) != NULL; }
+
+// Takes the ":%.15g" off a watched word. False when what follows the colon is not one conversion of a number.
+static bool take_format(char *word, Format *f)
+{
+    *f = (Format){0};
+    char *p = strchr(word, ':');
+    if (!p) return true;
+    *p++ = '\0';
+    if (*p != '%') return false;
+    const char *from = p++;
+    p += strspn(p, "-+#0");
+    for (int digits = 0; isdigit((unsigned char)*p); p++) if (++digits > 2) return false;
+    if (*p == '.') {
+        p++;
+        for (int digits = 0; isdigit((unsigned char)*p); p++) if (++digits > 2) return false;
+    }
+    size_t n = (size_t)(p - from);
+    if (n >= sizeof f->flags) return false;
+    memcpy(f->flags, from, n);
+    p += strspn(p, "hlLqjzt"); // as in "%lf" and "%zu"
+    if (*p == '\0' || !strchr("aAeEfFgGdiuxXo", *p) || p[1] != '\0') return false;
+    f->conversion = *p;
+    return true;
+}
+
+static bool format_fits(const Format *f, const DwarfType *t, int depth);
+static bool has_view(const Global *g);
+static const DwarfType *bare(const DwarfType *t);
+
+// Whether a watched global can be shown with the format after its name, if there is one.
+static bool check_format(const Global *g, const char *name, const char *text, const Format *f, bool valid, String_Builder *error)
+{
+    const DwarfType *t = bare(g->dtype);
+    if (t && t->kind == DW_POINTER && has_view(g)) t = t->target; // "//%view xs[n]": its elements
+    if (!valid)
+        sb_appendf(error, "//%%watch: %s: the format must be one printf conversion of a number, without spaces, like %%.15g, %%.3e or %%x", text);
+    else if (f->conversion && !g->dtype)
+        sb_appendf(error, "//%%watch: %s: the type of %s is not known, so it cannot have a format: %s writes no debug information", text, name, session_cc);
+    else if (f->conversion && !format_fits(f, t, 0))
+        sb_appendf(error, "//%%watch: %s: %%%c is for %s, and %s has none", text, f->conversion,
+                   format_is_integer(f) ? "integers" : "floating-point numbers", name);
+    return error->count == 0;
+}
+
 static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
 {
     static Globals next = {0};
@@ -1517,6 +1600,19 @@ static bool host_run(const char *library, const char *function, const char *code
     sb_appendf(&command, "%s\n%s\n", library, function);
 #ifdef __linux__
     read_globals(library, &next);
+    char word[128], text[128];
+    for (const char *p = watch_line; p && (p = watch_word(p, word));) {
+        Format format;
+        strcpy(text, word);
+        bool valid = take_format(word, &format);
+        const Global *g = find_global(&next, word);
+        if (!g) sb_appendf(error, "//%%watch: no global is named %s (a variable in braces, a static or a const one of a cell is not a global)", word);
+        if (!g || !check_format(g, word, text, &format, valid, error)) {
+            sb_free(command);
+            return false;
+        }
+    }
+    watched = &next;
     plan_copies(&workspace, &next, &command);
 #endif
     sb_append_null(&command);
@@ -1848,6 +1944,48 @@ static uint64_t little_endian(const unsigned char *b, size_t n)
     return v;
 }
 
+// What a base type holds: 'f' a floating-point number, 'i' an integer, 0 neither (complex).
+static char number_kind(const DwarfType *t)
+{
+    const char *name = t->name ? t->name : "";
+    if (strstr(name, "complex")) return 0;
+    if (strcmp(name, "float") == 0 || strcmp(name, "double") == 0 || strcmp(name, "long double") == 0) return 'f';
+    return t->size <= 8 ? 'i' : 0;
+}
+
+// Whether a value of the type has a number in it that the format can show.
+static bool format_fits(const Format *f, const DwarfType *t, int depth)
+{
+    t = bare(t);
+    if (!t || depth > 8) return false; // damaged debug information may hold a struct inside itself
+    if (t->kind == DW_BASE) return number_kind(t) == (format_is_integer(f) ? 'i' : 'f');
+    if (t->kind == DW_ENUM) return format_is_integer(f);
+    if (t->kind == DW_ARRAY) return format_fits(f, t->target, depth + 1);
+    if (t->kind == DW_STRUCT || t->kind == DW_UNION)
+        for (size_t i = 0; i < t->member_count; i++) if (format_fits(f, t->members[i].type, depth + 1)) return true;
+    return false;
+}
+
+static void formatted_integer(uint64_t u, int64_t i, String_Builder *sb)
+{
+    char format[32];
+    snprintf(format, sizeof format, "%sll%c", number_format->flags, number_format->conversion);
+    if (strchr("di", number_format->conversion)) sb_appendf(sb, format, (long long)i);
+    else                                         sb_appendf(sb, format, (unsigned long long)u);
+}
+
+static void formatted_float(const unsigned char *b, size_t size, String_Builder *sb)
+{
+    char format[32];
+    float f;
+    double d;
+    long double l;
+    snprintf(format, sizeof format, "%s%s%c", number_format->flags, size > sizeof d ? "L" : "", number_format->conversion);
+    if (size == sizeof f)      memcpy(&f, b, sizeof f), sb_appendf(sb, format, f);
+    else if (size == sizeof d) memcpy(&d, b, sizeof d), sb_appendf(sb, format, d);
+    else if (size == sizeof l) memcpy(&l, b, sizeof l), sb_appendf(sb, format, l);
+}
+
 // A number of a base type, from its bytes: "3", "-1", "2.5", "true", "65 'A'".
 static void base_value(const DwarfType *t, const unsigned char *b, String_Builder *sb)
 {
@@ -1855,7 +1993,12 @@ static void base_value(const DwarfType *t, const unsigned char *b, String_Builde
     bool is_unsigned = strstr(name, "unsigned") != NULL;
     uint64_t u = little_endian(b, t->size);
     int64_t i = t->size < 8 && !is_unsigned && (u >> (8 * t->size - 1) & 1) ? (int64_t)(u | ~0ull << 8 * t->size) : (int64_t)u;
-    if (strstr(name, "complex")) {
+    char kind = number_format ? number_kind(t) : 0;
+    if (kind == 'i' && format_is_integer(number_format)) {
+        formatted_integer(u, i, sb);
+    } else if (kind == 'f' && !format_is_integer(number_format)) {
+        formatted_float(b, t->size, sb);
+    } else if (strstr(name, "complex")) {
         sb_append_cstr(sb, "(complex)");
     } else if (strcmp(name, "float") == 0 && t->size == 4) {
         float f;
@@ -1885,7 +2028,9 @@ static void base_value(const DwarfType *t, const unsigned char *b, String_Builde
 static void bits_value(const DwarfMember *m, const unsigned char *b, size_t n, String_Builder *sb)
 {
     uint64_t bits = little_endian(b, n) >> m->bit_offset;
-    sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
+    if (m->bit_size < 64) bits &= (1ull << m->bit_size) - 1;
+    if (number_format && format_is_integer(number_format)) formatted_integer(bits, (int64_t)bits, sb);
+    else sb_appendf(sb, "%llu", (unsigned long long)bits);
 }
 
 // Where the bytes of a value come from: 'r' and 'a' as the host's "read" takes them, or 0 (initial bytes, or a
@@ -2006,10 +2151,10 @@ static bool view_value(const Viewer *v, Place at, String_Builder *sb, char *note
 
 // A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
 // struct, a char array and what a char * points at as a string. A type's viewer comes first, wherever a value of
-// that type is. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
+// that type is, unless a format was asked for: then that shows the numbers it fits. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
 static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t n, String_Builder *sb, int depth)
 {
-    const Viewer *v = at.kind ? viewer_of(t) : NULL;
+    const Viewer *v = at.kind && !number_format ? viewer_of(t) : NULL;
     if (v) {
         char note[256];
         if (view_value(v, at, sb, note, sizeof note)) return;
@@ -2033,7 +2178,8 @@ static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t
         const char *name = NULL;
         for (size_t i = 0; i < t->member_count && !name; i++)
             if (t->members[i].offset == v) name = t->members[i].name;
-        if (name) sb_appendf(sb, "%s", name);
+        if (number_format && format_is_integer(number_format)) formatted_integer(u, v, sb);
+        else if (name) sb_appendf(sb, "%s", name);
         else sb_appendf(sb, "%lld", v);
     } else if (t->kind == DW_POINTER) {
         uint64_t p = little_endian(b, size);
@@ -2058,7 +2204,8 @@ static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t
         const DwarfType *e = bare(t->target);
         size_t each = dwarf_size(e), count = each ? size / each : 0;
         if (count > n / (each ? each : 1)) count = n / (each ? each : 1);
-        if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")) { // a string
+        if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")
+            && !(number_format && depth == 0 && format_is_integer(number_format))) { // a string
             string_value(b, count, sb);
             return;
         }
@@ -2354,6 +2501,103 @@ static bool view_lines(const char *code, String_Builder *error)
     return true;
 }
 
+static char watch_display[96]; // the display id of the watch under the cell in progress, "" before it shows
+static String_Builder watch_shown = {0};
+
+// Shows the watched names' values under the cell, in place of those before; nothing when none has changed.
+static void show_watch(const char *const *names, char *const *values, const bool *typeset, size_t count)
+{
+    static size_t number = 0;
+    String_Builder plain = {0}, html = {0}, json = {0};
+    for (size_t i = 0; i < count; i++) {
+        sb_appendf(&plain, "%s = %s\n", names[i], values[i]);
+        sb_append_cstr(&html, "<div><code>");
+        append_escaped(&html, names[i], false);
+        sb_append_cstr(&html, typeset && typeset[i] ? "</code> = " : " = ");
+        append_escaped(&html, values[i], false);
+        sb_append_cstr(&html, typeset && typeset[i] ? "</div>" : "</code></div>");
+    }
+    sb_append_null(&plain);
+    sb_append_null(&html);
+    if (watch_shown.count != plain.count || memcmp(watch_shown.items, plain.items, plain.count) != 0) {
+        if (!watch_display[0])
+            snprintf(watch_display, sizeof watch_display, "hj-watch-%lx-%d-%zu", (unsigned long)time(NULL), (int)getpid(), ++number);
+        sb_append_cstr(&json, "{\"data\": {\"text/html\": \"");
+        append_escaped(&json, html.items, true);
+        sb_append_cstr(&json, "\", \"text/plain\": \"");
+        append_escaped(&json, plain.items, true);
+        sb_appendf(&json, "\"}, \"metadata\": {}, \"transient\": {\"display_id\": \"%s\"}}", watch_display);
+        send_frame("display", json.items, json.count);
+        watch_shown.count = 0;
+        sb_append_buf(&watch_shown, plain.items, plain.count);
+    }
+    sb_free(plain);
+    sb_free(html);
+    sb_free(json);
+}
+
+#define WATCHES 32
+// While the cell runs: reads its process from outside, so values are plain (no viewers, no text of a char *).
+static void show_watched(void)
+{
+    static char words[WATCHES][128];
+    const char *names[WATCHES];
+    char *values[WATCHES];
+    size_t count = 0;
+    bool ok = true;
+    for (const char *p = watch_line; ok && count < WATCHES && (p = watch_word(p, words[count]));) {
+        Format format;
+        take_format(words[count], &format);
+        Global *g = find_global(watched, words[count]);
+        unsigned char bytes[4096];
+        size_t size = g->size < sizeof bytes ? g->size : sizeof bytes;
+        struct iovec local = { bytes, size }, remote = { (char *)running_base + g->addr, size };
+        if (!(ok = process_vm_readv(running_pid, &local, 1, &remote, 1, 0) == (ssize_t)size)) break; // it ended, or may not be read
+        String_Builder value = {0};
+        number_format = format.conversion ? &format : NULL;
+        preview(g->dtype, (Place){0}, bytes, size, &value, 0);
+        number_format = NULL;
+        sb_append_null(&value);
+        names[count] = words[count];
+        values[count++] = value.items;
+    }
+    if (ok) show_watch(names, values, NULL, count);
+    for (size_t i = 0; i < count; i++) free(values[i]);
+}
+
+// After the cell ended well: the values it left, as //%whos shows them.
+static void show_watch_end(void)
+{
+    static char words[WATCHES][128];
+    const char *names[WATCHES];
+    char *values[WATCHES] = {0};
+    bool typeset[WATCHES] = {0};
+    size_t count = 0;
+    String_Builder ignored = {0};
+    name_typedefs(&workspace);
+    for (const char *p = watch_line; count < WATCHES && (p = watch_word(p, words[count]));) {
+        Format format;
+        take_format(words[count], &format);
+        Global *g = find_global(&workspace, words[count]);
+        char **value = NULL;
+        bool *math = NULL;
+        number_format = format.conversion ? &format : NULL;
+        if (g && previews(&(Globals){ .items = g, .count = 1 }, &value, &math, &ignored) && value) {
+            names[count] = words[count];
+            typeset[count] = math[0];
+            values[count++] = value[0];
+        }
+        number_format = NULL;
+        free(value);
+        free(math);
+        if (host_lost) break;
+    }
+    show_watch(names, values, typeset, count);
+    for (size_t i = 0; i < count; i++) free(values[i]);
+    sb_free(ignored);
+    forget_lost();
+}
+
 // "//%whos": a table of the globals of the definitions (known_globals()), in notebook order, with type, size,
 // defining cell and a preview of the value.
 static bool whos(const char *code, String_Builder *error)
@@ -2447,6 +2691,24 @@ static const char *magic_word(const char *code, const char *magic_text)
         return temp_sprintf(SV_Fmt, SV_Arg(name));
     }
     return NULL;
+}
+
+// The names on the cell's //%watch: lines, or NULL when it has none. Good until the next call.
+static const char *watch_names(const char *code)
+{
+    static String_Builder names = {0};
+    String_View rest = sv_from_cstr(code), magic = sv_from_cstr("//%watch:");
+    bool any = false;
+    names.count = 0;
+    while (rest.count > 0) {
+        String_View line = next_line(&rest);
+        if (!sv_starts_with(line, magic)) continue;
+        any = true;
+        sb_append_buf(&names, line.data + magic.count, line.count - magic.count);
+        sb_append_cstr(&names, " ");
+    }
+    sb_append_null(&names);
+    return any ? names.items : NULL;
 }
 
 static const char *cell_name(const char *code) { return magic_word(code, "//%name:"); }
@@ -3662,6 +3924,9 @@ static void run_cell(const char *id, const char *code)
     } else if (repeat && (!*repeat || *repeat_end || times < 1 || times > 100000)) {
         ok = false;
         sb_append_cstr(&error, "//%repeat: takes a count from 1 to 100000");
+    } else if ((is_test || from || repeat) && has_magic(code, "//%watch:")) {
+        ok = false;
+        sb_append_cstr(&error, "//%watch: is for a statement cell that runs in the workspace, not for a test or a cell with //%from: or //%repeat:");
 #ifdef _WIN32
     } else if (from || repeat) {
         ok = false;
@@ -3743,9 +4008,18 @@ static void run_cell(const char *id, const char *code)
             } else if (built == CELL_STATEMENT) {
                 if (name) set_named_cell(id, name, code);
                 else      remove_named_cell(named_cell_of(id));
+#ifdef __linux__
+                watch_line = watch_names(code);
+                watch_display[0] = '\0';
+                watch_shown.count = 0;
+#endif
                 ok = host_run(lib, "hj_cell", code, ms, &error);
                 delete_file(lib);
                 if (ok) set_cell_globals(id, cell_decls, cell_names); // after a crash the workspace is as before the cell
+#ifdef __linux__
+                if (ok && watch_line) show_watch_end();
+                watch_line = NULL;
+#endif
                 if (checks.count > 0) show_checks(NULL, ok ? NULL : cell_end, NULL, &ok, &error);
                 if (name && ok) host_keep(name);
                 else if (name)  remove_kept(name);
