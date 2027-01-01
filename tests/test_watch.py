@@ -115,6 +115,14 @@ def test_a_format_is_of_one_name(notebook):
     assert "{1, 0, 0}" in whos(notebook)
 
 
+def test_a_format_of_a_pointer_with_a_view(notebook):
+    notebook.ok(DEFS + "\ndouble *ys; int n;", "defs")
+    assert "ys has none" in notebook.fails("//%watch: ys:%.2f\nn = 0;").evalue
+    notebook.ok("//%view ys[n]", "view")
+    cell = notebook.ok("//%watch: ys:%.2f\nn = 2; ys = calloc(2, sizeof *ys); ys[1] = 0.5;", "run")
+    assert shown(cell)[0][-1] == "ys = {0.00, 0.50}\n"
+
+
 PRECISE = """#include <stdio.h>
 #include <unistd.h>
 #include <hj.h>

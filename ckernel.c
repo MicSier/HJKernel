@@ -1574,15 +1574,19 @@ static bool take_format(char *word, Format *f)
 }
 
 static bool format_fits(const Format *f, const DwarfType *t, int depth);
+static bool has_view(const Global *g);
+static const DwarfType *bare(const DwarfType *t);
 
 // Whether a watched global can be shown with the format after its name, if there is one.
 static bool check_format(const Global *g, const char *name, const char *text, const Format *f, bool valid, String_Builder *error)
 {
+    const DwarfType *t = bare(g->dtype);
+    if (t && t->kind == DW_POINTER && has_view(g)) t = t->target; // "//%view xs[n]": its elements
     if (!valid)
         sb_appendf(error, "//%%watch: %s: the format must be one printf conversion of a number, without spaces, like %%.15g, %%.3e or %%x", text);
     else if (f->conversion && !g->dtype)
         sb_appendf(error, "//%%watch: %s: the type of %s is not known, so it cannot have a format: %s writes no debug information", text, name, session_cc);
-    else if (f->conversion && !format_fits(f, g->dtype, 0))
+    else if (f->conversion && !format_fits(f, t, 0))
         sb_appendf(error, "//%%watch: %s: %%%c is for %s, and %s has none", text, f->conversion,
                    format_is_integer(f) ? "integers" : "floating-point numbers", name);
     return error->count == 0;
