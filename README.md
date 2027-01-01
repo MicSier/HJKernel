@@ -427,14 +427,25 @@ Three things are added, each marked, and only where C would otherwise do somethi
 | `int a = 1, b = {0}/*hj*/;` | the same, next to a declaration with an initializer |
 | `{ //hj` ... `} //hj` | the cell has a name of its own (`const`, `static`, `typedef`, `int v[] = ...`) that a later cell uses for something else |
 
+**Editing the program.** `hj sync` again, with either file's name, puts your edits into the notebook's cells, whose outputs
+stay, and writes the program anew. Reload the notebook in JupyterLab afterwards (File > Reload Notebook from Disk).
+
+- A line `//%%` starts a new cell, `//%% [markdown]` a text cell (its lines are comments). A new cell follows the one before it.
+- A marker removed with what is under it removes the cell, its outputs included; cells that change places do so in the notebook.
+- The definitions stay before `main()`, and code stays between markers: the lines around `main()` are written by `hj`.
+- A cell that does not build any more changes nothing: both files stay as they are, and `hj` shows the compiler's message.
+- When both files changed, `hj` names the cells that differ and changes nothing. `hj sync --take rsrg_ising.c` takes the program's
+  side, `--take rsrg_ising.ipynb` the notebook's. Running and saving a notebook is no change, only editing its cells is.
+- Without the notebook, `hj sync rsrg_ising.c` makes one, without outputs.
+
 `hj` writes nothing, and names the cell, where the program would differ: a `return` before the last cell, `//%undo`, a
 macro that a later definition cell defines under a name already used, or a name that two cells use differently and a scope
-cannot separate. Rename it. It also leaves a `.c` file alone that it did not write, or that you edited since.
+cannot separate. Rename it. It also leaves a `.c` file alone that it did not write.
 
 Not in the program, but in it as comments: tests, cells with `//%from:` or `//%repeat:`, `//%whos`, `//%view`, whole programs,
 and cells that do not build. Differences that remain: a cell that fails while it runs, as a failed `HJ_CHECK` does, stops
-Run All but not the program, and `cc` compiles what TinyCC compiled in the notebook. Only from `.ipynb` to `.c` so far,
-and on Linux.
+Run All but not the program, and `cc` compiles what TinyCC compiled in the notebook. Only on
+Linux.
 
 ### Testing notebooks in CI: `tools/hj_test.py`
 
@@ -642,7 +653,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
-| [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edited and foreign files left alone; damaged notebooks |
+| [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edits in the program back into the notebook, new, removed and moved cells, both sides changed, slips that change nothing; round trips of the examples and RG's notebook byte for byte; damaged notebooks |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb`, `state.ipynb` and `watch.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
