@@ -9,12 +9,11 @@ import subprocess
 import nbformat
 import pytest
 
-from conftest import BUILD, CKERNEL, ROOT
-from test_notebooks import RG
+from conftest import BUILD, CKERNEL, committed
+from test_notebooks import EXAMPLES, RG
 
 pytestmark = pytest.mark.linux
 HJ = os.path.join(BUILD, "hj")
-EXAMPLES = os.path.join(ROOT, "examples")
 
 
 def notebook(path, *cells):
@@ -324,8 +323,7 @@ def copied(name, tmp_path):
     """An example's or RG's notebook in tmp_path, finding CymCalc in RG's folder."""
     if name in ("watch", "rsrg_ising") and not os.path.isdir(RG):
         pytest.skip(f"no RG checkout at {RG}")
-    with open(os.path.join(RG if name == "rsrg_ising" else EXAMPLES, name + ".ipynb")) as f:
-        text = f.read()
+    text = committed(RG if name == "rsrg_ising" else EXAMPLES, name + ".ipynb")
     text = text.replace("//%cflags: -I. ", f"//%cflags: -I{RG} ").replace("//%cflags: -I.\\n", f"//%cflags: -I{RG}\\n").replace("-I../../RG", "-I" + RG)
     path = tmp_path / (name + ".ipynb")
     path.write_text(text)

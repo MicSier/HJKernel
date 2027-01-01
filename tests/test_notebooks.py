@@ -7,9 +7,10 @@ import sys
 import nbformat
 import pytest
 
-from conftest import CKERNEL
+from conftest import CKERNEL, ROOT, committed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+EXAMPLES = os.path.join(ROOT, "examples")
 RG = os.path.abspath(os.environ.get("RG_DIR", os.path.join(HERE, "..", "..", "RG")))
 
 
@@ -71,7 +72,7 @@ def test_bench_finds_a_failing_cell(bench):
 @pytest.mark.parametrize("name", ["display", "animation", "plots"])
 def test_examples_reproduce_their_outputs(bench, compiler, name):
     """animation.ipynb stores one picture, which 50 updates of an area redrew while it ran."""
-    nb = nbformat.read(os.path.join(HERE, "..", "examples", f"{name}.ipynb"), as_version=4)
+    nb = nbformat.reads(committed(EXAMPLES, f"{name}.ipynb"), as_version=4)
     r, _ = bench(nb, "-n", "1", compiler=compiler)
     assert r.returncode == 0, r.stdout + r.stderr
 
@@ -80,7 +81,7 @@ def test_examples_reproduce_their_outputs(bench, compiler, name):
 def test_testing_example_reproduces_its_outputs(bench, compiler):
     """testing.ipynb, its last cell failing on purpose; the //%repeat: cell runs once here, so that it prints no
     run times, which differ from run to run."""
-    nb = nbformat.read(os.path.join(HERE, "..", "examples", "testing.ipynb"), as_version=4)
+    nb = nbformat.reads(committed(EXAMPLES, "testing.ipynb"), as_version=4)
     cell = next(c for c in nb.cells if c.cell_type == "code" and "//%repeat: 20" in c.source)
     cell.source = cell.source.replace("//%repeat: 20", "//%repeat: 1")
     for o in cell.outputs:
@@ -95,7 +96,7 @@ def test_state_example_reproduces_its_outputs(bench, compiler):
     """state.ipynb: globals carried between cells, which only Linux does. Its //%whos cell is left out (types
     depend on the compiler, and the table shows a heap address), and so is its section on warnings, whose
     wording changes between gcc versions (test_cell_globals.py checks the warning)."""
-    nb = nbformat.read(os.path.join(HERE, "..", "examples", "state.ipynb"), as_version=4)
+    nb = nbformat.reads(committed(EXAMPLES, "state.ipynb"), as_version=4)
     nb.cells = [c for c in nb.cells if c.source != "//%whos"]
     nb.cells = nb.cells[:next(i for i, c in enumerate(nb.cells) if c.source.startswith("## Warnings"))]
     r, _ = bench(nb, "-n", "1", compiler=compiler)
@@ -106,7 +107,7 @@ def test_state_example_reproduces_its_outputs(bench, compiler):
 def test_watch_example_shows_its_last_values(start, typed, compiler):
     """watch.ipynb: how often a watch is redrawn depends on the machine, so only what each cell leaves counts.
     Its last part needs CymCalc from RG, and is left out without it."""
-    nb = nbformat.read(os.path.join(HERE, "..", "examples", "watch.ipynb"), as_version=4)
+    nb = nbformat.reads(committed(EXAMPLES, "watch.ipynb"), as_version=4)
     last = next(i for i, c in enumerate(nb.cells) if c.source.startswith("## CymCalc"))
     if os.path.isdir(RG):
         nb.cells[last + 1].source = nb.cells[last + 1].source.replace("-I../../RG", "-I" + RG)
@@ -121,7 +122,7 @@ def test_watch_example_shows_its_last_values(start, typed, compiler):
         assert [ran.evalue] == errors if errors else ran.status == "ok"
         shown = [m["content"]["data"]["text/plain"] for m in ran.messages if m["msg_type"] in ("display_data", "update_display_data")]
         saved = [o.data["text/plain"] for o in cell.outputs if o.output_type == "display_data"]
-        assert shown[-1:] == saved
+        assert "".join(shown[-1:]) == "".join(saved), cell.source
         watched += len(saved)
     assert watched == (11 if os.path.isdir(RG) else 9)
 

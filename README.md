@@ -661,6 +661,9 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.
 
+The notebooks of `examples/` and RG's are tested as last committed, so running and saving them in JupyterLab breaks no
+test. A change to an example counts once it is committed.
+
 A test that needs something missing is skipped, and the summary at the end gives the reason: `tcc` not on
 the PATH, or no [RG](https://github.com/MicSier/RG) checkout next to this repository (`RG_DIR` names
 another). The RG test reads the notebook as committed in RG, so outputs saved while trying it in
