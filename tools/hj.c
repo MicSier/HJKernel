@@ -273,7 +273,7 @@ static char *set_to_zero(const char *text)
         Unset *u = &unset.items[i];
         if (!u->others && !u->starts) continue;
         size_t at = u->others ? u->after : u->statement;
-        sb_append_buf(&sb, text + copied, at - copied);
+        if (at > copied) sb_append_buf(&sb, text + copied, at - copied);
         sb_append_cstr(&sb, u->others ? " = {0}/*hj*/" : "static/*hj*/ ");
         copied = at;
     }
