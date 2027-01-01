@@ -117,7 +117,8 @@ def test_without_debug_information_bytes(kernel, compiler, tmp_path):
 def test_requests_wait_for_the_running_cell(notebook):
     """And interrupts, on the same channel, do not wait for them."""
     kc = notebook.kc
-    notebook.execute("sleep(1); counter = 5;")
+    notebook.execute("sleep(2); counter = 5;")
+    time.sleep(0.5)  # the cell and the request come on different channels: the cell first
     assert rows(notebook)["counter"][1] == "5"
     notebook.execute("sleep(30);")
     time.sleep(0.5)
