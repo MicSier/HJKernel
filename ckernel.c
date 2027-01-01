@@ -1541,6 +1541,53 @@ static const char *watch_word(const char *p, char word[128])
     return p + n;
 }
 
+// A printf format for the numbers of a value ("//%watch: xi:%.15g"): flags, width and precision, then the
+// conversion. The length modifier is the kernel's to choose, from the number's type.
+typedef struct { char flags[16], conversion; } Format;
+
+static const Format *number_format; // of the preview being made; NULL: the usual one
+
+static bool format_is_integer(const Format *f) { return strchr("diuxXo", f->conversion) != NULL; }
+
+// Takes the ":%.15g" off a watched word. False when what follows the colon is not one conversion of a number.
+static bool take_format(char *word, Format *f)
+{
+    *f = (Format){0};
+    char *p = strchr(word, ':');
+    if (!p) return true;
+    *p++ = '\0';
+    if (*p != '%') return false;
+    const char *from = p++;
+    p += strspn(p, "-+#0");
+    for (int digits = 0; isdigit((unsigned char)*p); p++) if (++digits > 2) return false;
+    if (*p == '.') {
+        p++;
+        for (int digits = 0; isdigit((unsigned char)*p); p++) if (++digits > 2) return false;
+    }
+    size_t n = (size_t)(p - from);
+    if (n >= sizeof f->flags) return false;
+    memcpy(f->flags, from, n);
+    p += strspn(p, "hlLqjzt"); // as in "%lf" and "%zu"
+    if (*p == '\0' || !strchr("aAeEfFgGdiuxXo", *p) || p[1] != '\0') return false;
+    f->conversion = *p;
+    return true;
+}
+
+static bool format_fits(const Format *f, const DwarfType *t, int depth);
+
+// Whether a watched global can be shown with the format after its name, if there is one.
+static bool check_format(const Global *g, const char *name, const char *text, const Format *f, bool valid, String_Builder *error)
+{
+    if (!valid)
+        sb_appendf(error, "//%%watch: %s: the format must be one printf conversion of a number, without spaces, like %%.15g, %%.3e or %%x", text);
+    else if (f->conversion && !g->dtype)
+        sb_appendf(error, "//%%watch: %s: the type of %s is not known, so it cannot have a format: %s writes no debug information", text, name, session_cc);
+    else if (f->conversion && !format_fits(f, g->dtype, 0))
+        sb_appendf(error, "//%%watch: %s: %%%c is for %s, and %s has none", text, f->conversion,
+                   format_is_integer(f) ? "integers" : "floating-point numbers", name);
+    return error->count == 0;
+}
+
 static bool host_run(const char *library, const char *function, const char *code, double ms[3], String_Builder *error)
 {
     static Globals next = {0};
@@ -1549,13 +1596,18 @@ static bool host_run(const char *library, const char *function, const char *code
     sb_appendf(&command, "%s\n%s\n", library, function);
 #ifdef __linux__
     read_globals(library, &next);
-    char word[128];
-    for (const char *p = watch_line; p && (p = watch_word(p, word));)
-        if (!find_global(&next, word)) {
-            sb_appendf(error, "//%%watch: no global is named %s (a variable in braces, a static or a const one of a cell is not a global)", word);
+    char word[128], text[128];
+    for (const char *p = watch_line; p && (p = watch_word(p, word));) {
+        Format format;
+        strcpy(text, word);
+        bool valid = take_format(word, &format);
+        const Global *g = find_global(&next, word);
+        if (!g) sb_appendf(error, "//%%watch: no global is named %s (a variable in braces, a static or a const one of a cell is not a global)", word);
+        if (!g || !check_format(g, word, text, &format, valid, error)) {
             sb_free(command);
             return false;
         }
+    }
     watched = &next;
     plan_copies(&workspace, &next, &command);
 #endif
@@ -1888,6 +1940,48 @@ static uint64_t little_endian(const unsigned char *b, size_t n)
     return v;
 }
 
+// What a base type holds: 'f' a floating-point number, 'i' an integer, 0 neither (complex).
+static char number_kind(const DwarfType *t)
+{
+    const char *name = t->name ? t->name : "";
+    if (strstr(name, "complex")) return 0;
+    if (strcmp(name, "float") == 0 || strcmp(name, "double") == 0 || strcmp(name, "long double") == 0) return 'f';
+    return t->size <= 8 ? 'i' : 0;
+}
+
+// Whether a value of the type has a number in it that the format can show.
+static bool format_fits(const Format *f, const DwarfType *t, int depth)
+{
+    t = bare(t);
+    if (!t || depth > 8) return false; // damaged debug information may hold a struct inside itself
+    if (t->kind == DW_BASE) return number_kind(t) == (format_is_integer(f) ? 'i' : 'f');
+    if (t->kind == DW_ENUM) return format_is_integer(f);
+    if (t->kind == DW_ARRAY) return format_fits(f, t->target, depth + 1);
+    if (t->kind == DW_STRUCT || t->kind == DW_UNION)
+        for (size_t i = 0; i < t->member_count; i++) if (format_fits(f, t->members[i].type, depth + 1)) return true;
+    return false;
+}
+
+static void formatted_integer(uint64_t u, int64_t i, String_Builder *sb)
+{
+    char format[32];
+    snprintf(format, sizeof format, "%sll%c", number_format->flags, number_format->conversion);
+    if (strchr("di", number_format->conversion)) sb_appendf(sb, format, (long long)i);
+    else                                         sb_appendf(sb, format, (unsigned long long)u);
+}
+
+static void formatted_float(const unsigned char *b, size_t size, String_Builder *sb)
+{
+    char format[32];
+    float f;
+    double d;
+    long double l;
+    snprintf(format, sizeof format, "%s%s%c", number_format->flags, size > sizeof d ? "L" : "", number_format->conversion);
+    if (size == sizeof f)      memcpy(&f, b, sizeof f), sb_appendf(sb, format, f);
+    else if (size == sizeof d) memcpy(&d, b, sizeof d), sb_appendf(sb, format, d);
+    else if (size == sizeof l) memcpy(&l, b, sizeof l), sb_appendf(sb, format, l);
+}
+
 // A number of a base type, from its bytes: "3", "-1", "2.5", "true", "65 'A'".
 static void base_value(const DwarfType *t, const unsigned char *b, String_Builder *sb)
 {
@@ -1895,7 +1989,12 @@ static void base_value(const DwarfType *t, const unsigned char *b, String_Builde
     bool is_unsigned = strstr(name, "unsigned") != NULL;
     uint64_t u = little_endian(b, t->size);
     int64_t i = t->size < 8 && !is_unsigned && (u >> (8 * t->size - 1) & 1) ? (int64_t)(u | ~0ull << 8 * t->size) : (int64_t)u;
-    if (strstr(name, "complex")) {
+    char kind = number_format ? number_kind(t) : 0;
+    if (kind == 'i' && format_is_integer(number_format)) {
+        formatted_integer(u, i, sb);
+    } else if (kind == 'f' && !format_is_integer(number_format)) {
+        formatted_float(b, t->size, sb);
+    } else if (strstr(name, "complex")) {
         sb_append_cstr(sb, "(complex)");
     } else if (strcmp(name, "float") == 0 && t->size == 4) {
         float f;
@@ -1925,7 +2024,9 @@ static void base_value(const DwarfType *t, const unsigned char *b, String_Builde
 static void bits_value(const DwarfMember *m, const unsigned char *b, size_t n, String_Builder *sb)
 {
     uint64_t bits = little_endian(b, n) >> m->bit_offset;
-    sb_appendf(sb, "%llu", (unsigned long long)(m->bit_size < 64 ? bits & ((1ull << m->bit_size) - 1) : bits));
+    if (m->bit_size < 64) bits &= (1ull << m->bit_size) - 1;
+    if (number_format && format_is_integer(number_format)) formatted_integer(bits, (int64_t)bits, sb);
+    else sb_appendf(sb, "%llu", (unsigned long long)bits);
 }
 
 // Where the bytes of a value come from: 'r' and 'a' as the host's "read" takes them, or 0 (initial bytes, or a
@@ -2046,10 +2147,10 @@ static bool view_value(const Viewer *v, Place at, String_Builder *sb, char *note
 
 // A short preview of a value from its first n bytes: a number, the first elements of an array, one level of a
 // struct, a char array and what a char * points at as a string. A type's viewer comes first, wherever a value of
-// that type is. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
+// that type is, unless a format was asked for: then that shows the numbers it fits. Without its type (TinyCC 0.9.27 writes none) the first bytes in hex.
 static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t n, String_Builder *sb, int depth)
 {
-    const Viewer *v = at.kind ? viewer_of(t) : NULL;
+    const Viewer *v = at.kind && !number_format ? viewer_of(t) : NULL;
     if (v) {
         char note[256];
         if (view_value(v, at, sb, note, sizeof note)) return;
@@ -2073,7 +2174,8 @@ static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t
         const char *name = NULL;
         for (size_t i = 0; i < t->member_count && !name; i++)
             if (t->members[i].offset == v) name = t->members[i].name;
-        if (name) sb_appendf(sb, "%s", name);
+        if (number_format && format_is_integer(number_format)) formatted_integer(u, v, sb);
+        else if (name) sb_appendf(sb, "%s", name);
         else sb_appendf(sb, "%lld", v);
     } else if (t->kind == DW_POINTER) {
         uint64_t p = little_endian(b, size);
@@ -2098,7 +2200,8 @@ static void preview(const DwarfType *t, Place at, const unsigned char *b, size_t
         const DwarfType *e = bare(t->target);
         size_t each = dwarf_size(e), count = each ? size / each : 0;
         if (count > n / (each ? each : 1)) count = n / (each ? each : 1);
-        if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")) { // a string
+        if (e && e->kind == DW_BASE && each == 1 && e->name && strstr(e->name, "char")
+            && !(number_format && depth == 0 && format_is_integer(number_format))) { // a string
             string_value(b, count, sb);
             return;
         }
@@ -2439,13 +2542,17 @@ static void show_watched(void)
     size_t count = 0;
     bool ok = true;
     for (const char *p = watch_line; ok && count < WATCHES && (p = watch_word(p, words[count]));) {
+        Format format;
+        take_format(words[count], &format);
         Global *g = find_global(watched, words[count]);
         unsigned char bytes[4096];
         size_t size = g->size < sizeof bytes ? g->size : sizeof bytes;
         struct iovec local = { bytes, size }, remote = { (char *)running_base + g->addr, size };
         if (!(ok = process_vm_readv(running_pid, &local, 1, &remote, 1, 0) == (ssize_t)size)) break; // it ended, or may not be read
         String_Builder value = {0};
+        number_format = format.conversion ? &format : NULL;
         preview(g->dtype, (Place){0}, bytes, size, &value, 0);
+        number_format = NULL;
         sb_append_null(&value);
         names[count] = words[count];
         values[count++] = value.items;
@@ -2465,14 +2572,18 @@ static void show_watch_end(void)
     String_Builder ignored = {0};
     name_typedefs(&workspace);
     for (const char *p = watch_line; count < WATCHES && (p = watch_word(p, words[count]));) {
+        Format format;
+        take_format(words[count], &format);
         Global *g = find_global(&workspace, words[count]);
         char **value = NULL;
         bool *math = NULL;
+        number_format = format.conversion ? &format : NULL;
         if (g && previews(&(Globals){ .items = g, .count = 1 }, &value, &math, &ignored) && value) {
             names[count] = words[count];
             typeset[count] = math[0];
             values[count++] = value[0];
         }
+        number_format = NULL;
         free(value);
         free(math);
         if (host_lost) break;

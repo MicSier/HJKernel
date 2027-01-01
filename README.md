@@ -183,7 +183,18 @@ times a second as they change, and at the end the values the cell left:
 for (step = 0; step < 1000000 && error > 1e-12; step++) error = relax(grid);
 ```
 
-The kernel reads them from outside the cell's process, so your code runs unchanged. After a crash or an interrupt the
+A colon and a `printf` conversion after a name say how its numbers are written, while the cell runs and at its end:
+
+```c
+//%watch: step:%06d error:%.3e x:%.16g mask:%#x
+```
+
+It is one conversion without spaces, and needs no `l` or `ll`. In an array or a struct it goes to every number it fits.
+A format that fits nothing is an error before the cell runs. It comes before a viewer, and needs debug information.
+To have one kind of number written your way everywhere, also in `//%whos`, name its type (`typedef double Precise;`)
+and give that name an `hj_viewer`. [examples/watch.ipynb](examples/watch.ipynb) compares the two, and a struct.
+
+The kernel reads the globals from outside the cell's process, so your code runs unchanged. After a crash or an interrupt the
 last values read stay, which shows how far it got. While the cell runs values are plain; viewers and the text of a
 `char *` come with the end. With `//%cflags: -O2` the compiler may keep a global in a register during a loop, and the
 watch sees it change late: declare it `volatile`. Tests and cells with `//%from:` or `//%repeat:` cannot be watched.
@@ -587,7 +598,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_variables.py](tests/test_variables.py) | The Variables panel's requests: the globals, structs, arrays, long arrays, pointers, a list, bit-fields, bad pointers, initial values, numbers from before a cell, waiting for a cell, the requests JupyterLab starts with, a host process that is gone |
 | [test_viewers.py](tests/test_viewers.py) | `hj_viewer()`: everywhere a value shows, typeset, the newest function and globals, structs, a viewer that crashes, hangs or says too much, a failing cell; `//%view`; `char *` as text |
 | [test_version.py](tests/test_version.py) | `//%version` against a scratch repository standing in for GitHub: the latest main, behind main, main not fetched, a development build with uncommitted changes, no answer, built without nob; the version in `kernel_info` |
-| [test_watch.py](tests/test_watch.py) | `//%watch:`: values during a run and at its end, a cell with much output, a crash, an interrupt, a viewer, errors |
+| [test_watch.py](tests/test_watch.py) | `//%watch:`: values during a run and at its end, a cell with much output, a crash, an interrupt, a viewer, errors; formats of numbers |
 | [test_whos.py](tests/test_whos.py) | `//%whos`: types, sizes, defining cells and previews of every kind of global, notebook order, the first bytes without debug information, after `//%undo`, nothing changed |
 | [test_host.py](tests/test_host.py) | Live output, kinds of globals, a function named like one of the C library's, resets when a type changes at the same size, function statics, crashes and rollback, `//%undo`, interrupts during the build and the run, cells waiting behind a failed or interrupted one |
 | [test_compilers.py](tests/test_compilers.py) | TinyCC and its fallback to `cc` |
@@ -602,7 +613,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
-| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb` and `state.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
+| [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb`, `state.ipynb` and `watch.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
 
 Tests that build cells run once with `tcc` and once with `cc`. `test_random.py` runs 50 sequences with new
 seeds each time; `HJ_SEQUENCES=500` runs more, and a failure names its seed, which `HJ_SEED=<seed>` replays.
