@@ -193,6 +193,8 @@ It is one conversion without spaces, and needs no `l` or `ll`. In an array or a 
 A format that fits nothing is an error before the cell runs. It comes before a viewer, and needs debug information.
 To have one kind of number written your way everywhere, also in `//%whos`, name its type (`typedef double Precise;`)
 and give that name an `hj_viewer`. [examples/watch.ipynb](examples/watch.ipynb) compares the two, and a struct.
+It also shows growing arrays, lists, trees and CymCalc's expressions: while the cell runs the watch follows no
+pointers, so these show an address (or an `ExprIndex`'s number) until the cell ends.
 
 The kernel reads the globals from outside the cell's process, so your code runs unchanged. After a crash or an interrupt the
 last values read stay, which shows how far it got. While the cell runs values are plain; viewers and the text of a

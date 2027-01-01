@@ -104,8 +104,14 @@ def test_state_example_reproduces_its_outputs(bench, compiler):
 
 @pytest.mark.linux
 def test_watch_example_shows_its_last_values(start, typed, compiler):
-    """watch.ipynb: how often a watch is redrawn depends on the machine, so only what each cell leaves counts."""
+    """watch.ipynb: how often a watch is redrawn depends on the machine, so only what each cell leaves counts.
+    Its last part needs CymCalc from RG, and is left out without it."""
     nb = nbformat.read(os.path.join(HERE, "..", "examples", "watch.ipynb"), as_version=4)
+    last = next(i for i, c in enumerate(nb.cells) if c.source.startswith("## CymCalc"))
+    if os.path.isdir(RG):
+        nb.cells[last + 1].source = nb.cells[last + 1].source.replace("-I../../RG", "-I" + RG)
+    else:
+        nb.cells = nb.cells[:last]
     kernel = start([CKERNEL], CC=compiler)
     watched = 0
     for i, cell in enumerate(c for c in nb.cells if c.cell_type == "code"):
@@ -117,7 +123,7 @@ def test_watch_example_shows_its_last_values(start, typed, compiler):
         saved = [o.data["text/plain"] for o in cell.outputs if o.output_type == "display_data"]
         assert shown[-1:] == saved
         watched += len(saved)
-    assert watched == 7
+    assert watched == (11 if os.path.isdir(RG) else 9)
 
 
 @pytest.fixture
