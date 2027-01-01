@@ -97,6 +97,7 @@ static bool copy_headers(const char *dir)
     const char *include = temp_sprintf("%sinclude", dir);
     return mkdir_if_not_exists(include) && copy_file("include/hj.h", temp_sprintf("%s/hj.h", include))
         && copy_file("include/hj_plot.h", temp_sprintf("%s/hj_plot.h", include))
+        && copy_file("include/hj.c", temp_sprintf("%s/hj.c", include))
         && copy_file("include/hj_stb_image_write.h", temp_sprintf("%s/hj_stb_image_write.h", include));
 }
 
@@ -140,6 +141,14 @@ static bool build(Cmd *cmd, const char *dir, bool sanitize)
     own_flags(cmd, sanitize);
     cmd_append(cmd, "-o", temp_sprintf("%shj_dwarf", dir), "tools/hj_dwarf.c");
     if (!cmd_run(cmd)) return false;
+#    ifdef __linux__
+    // hj sync: a notebook as a C program. It includes ckernel.c, whose rules for cells it follows.
+    cmd_append(cmd, "cc");
+    own_flags(cmd, sanitize);
+    version_flags(cmd);
+    cmd_append(cmd, "-o", temp_sprintf("%shj", dir), "tools/hj.c");
+    if (!cmd_run(cmd)) return false;
+#    endif
     // hj.h's implementation, which every cell links. Cells are not built with the sanitizers, so neither
     // is it: tests/test_display.py builds it into a sanitized program instead.
     cmd_append(cmd, "cc", "-O2", "-ffp-contract=off", "-shared", "-fPIC"); // the same figures on every machine

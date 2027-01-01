@@ -2903,8 +2903,13 @@ static void append_tokens(String_Builder *sb, const char *c, const Token *t, siz
 // static, extern or typedef ones, const objects, struct definitions with declarators, function pointers and
 // other declarators with parentheses, and unsized arrays. Returns the code to build, with decls NULL when
 // nothing moved; names gets the names moved, a line each.
+typedef struct { size_t statement, after; bool starts, others; } Unset; // a declarator moved that has no initializer: where
+                                // its declaration starts, where it ends; the declaration's first; whether others there have one
+typedef struct { Unset *items; size_t count, capacity; } Unsets;
+static Unsets unset = {0}; // those of the last globalize(), for tools/hj.c
 static char *globalize(const char *code, const char *file, char **decls, String_Builder *names)
 {
+    unset.count = 0;
     static const char *const stay[] = { "static", "extern", "typedef", "register", "auto", "_Thread_local", "thread_local",
         "return", "if", "else", "for", "while", "do", "switch", "case", "default", "goto", "break", "continue",
         "sizeof", "_Static_assert", "static_assert", "asm", "__asm__", NULL };
@@ -3026,6 +3031,10 @@ static char *globalize(const char *code, const char *file, char **decls, String_
             copied = items[i].end;
         }
         pending = 0;
+        bool any_init = false;
+        for (size_t i = 0; i < nd; i++) any_init |= ds[i].init != 0;
+        for (size_t i = 0; i < nd; i++)
+            if (!ds[i].init) da_append(&unset, ((Unset){ t[a].start, t[ds[i].to - 1].end, i == 0, any_init }));
         if (t[a].start > copied) sb_append_buf(&out, code + copied, t[a].start - copied);
         for (size_t i = 0; i < nd; i++) {
             Declarator *d = &ds[i];
