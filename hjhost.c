@@ -10,7 +10,9 @@
 //   run "<library path>\n<function>\n<copies>"  ->  ok "<load ms> <fork ms> <run ms> <result> <checkpoints> <dropped>",
 //                                                   error "<message>", back "<how>" or ended "<how>"
 //   undo ""                                     ->  back "exit 0" or error "<message>"
-//   use "<library>\n<library>\n..."             ->  ok "" or error "<message>"
+//   use "<library>\n=<spec>\t<library>\n..."    ->  ok "" or error "<message>"
+//   reload "<spec>\n<library>\nfrom <library>\n<copies>from ..."
+//                                               ->  ok "" or error "<message>"
 //   test "<from>\n<library path>\n<function>\n<times>\n<copies>"
 //                                               ->  ok "<load ms> <min ms> <median ms> <max ms> <result>",
 //                                                   back "<how>" or error "<message>"
@@ -32,8 +34,14 @@
 // (the child would have only the forking thread), so it drops its checkpoints and runs cells itself; if
 // one of those ends it, its parent answers ended "<how>" and ckernel starts a new host.
 //
-// use comes first, before any cell: it loads the libraries of the notebook's //%use: lines for good, with
-// their symbols visible to every library loaded after them.
+// use comes first, before any cell: it loads the libraries of the notebook's //%use: lines for good. The symbols of
+// plain ones are visible to every library loaded after them. Those after "=<spec>\t" are built from a header that
+// may change: a cell finds them through its own list of libraries, so the one it was linked with counts.
+//
+// reload loads a newer build of such a library, and copies the globals over from the build this process used last, by
+// the copies after that one's "from" line (from -1: a global to start again). A global that still has the value it was
+// loaded with is not copied: the new build's initializer counts. A process that has the library already does nothing,
+// so ckernel sends it before every cell: after an undo, the host is a process from before the change.
 //
 // test runs a cell in a copy of the host that ends with it, times times, each in a new copy: the copy loads
 // the library and applies copies (none: the cell sees its globals as initialized, as a test cell does), and
@@ -55,6 +63,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
+#  include <link.h>
+#endif
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -584,13 +595,102 @@ static void view(char *payload)
     free(text);
 }
 
-static void use(char *libraries)
+#ifdef __linux__
+// The libraries built from headers: where each is, and its data as it was loaded (the rest of its globals were 0).
+typedef struct { char *path, *base, *data, *loaded; size_t size; } Library;
+static Library *libraries;
+static int library_count;
+static struct { char *spec; int library; } *newest; // the build of each //%use: line that holds its globals' values
+static int newest_count;
+
+static int find_segments(struct dl_phdr_info *info, size_t size, void *out)
 {
-    for (char *path = strtok(libraries, "\n"); path; path = strtok(NULL, "\n"))
-        if (!dlopen(path, RTLD_NOW | RTLD_GLOBAL)) {
-            answer("error", "%s", dlerror());
-            return;
-        }
+    (void)size;
+    Library *l = out;
+    if (!info->dlpi_name || strcmp(info->dlpi_name, l->path) != 0) return 0;
+    l->base = (char *)info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type == PT_LOAD && (p->p_flags & PF_W)) l->data = l->base + p->p_vaddr, l->size = p->p_filesz;
+    }
+    return 1;
+}
+
+// The library's place in libraries, loaded if it is not there; -1: dlerror() says why not.
+static int load_library(const char *path)
+{
+    for (int i = 0; i < library_count; i++) if (strcmp(libraries[i].path, path) == 0) return i;
+    if (!dlopen(path, RTLD_NOW | RTLD_LOCAL)) return -1;
+    Library l = { .path = strdup(path) };
+    dl_iterate_phdr(find_segments, &l);
+    if (l.size > 0 && (l.loaded = malloc(l.size))) memcpy(l.loaded, l.data, l.size);
+    libraries = realloc(libraries, (size_t)(library_count + 1) * sizeof *libraries);
+    libraries[library_count] = l;
+    return library_count++;
+}
+
+// The byte at address as the library was loaded.
+static char loaded_byte(const Library *l, const char *address)
+{
+    return l->loaded && address >= l->data && address < l->data + l->size ? l->loaded[address - l->data] : 0;
+}
+
+static int *newest_of(const char *spec)
+{
+    for (int i = 0; i < newest_count; i++) if (strcmp(newest[i].spec, spec) == 0) return &newest[i].library;
+    newest = realloc(newest, (size_t)(newest_count + 1) * sizeof *newest);
+    newest[newest_count].spec = strdup(spec);
+    newest[newest_count].library = -1;
+    return &newest[newest_count++].library;
+}
+
+static void reload(char *payload)
+{
+    char *rest = payload, *spec = strsep(&rest, "\n"), *path = rest ? strsep(&rest, "\n") : NULL;
+    int *now = spec && path ? newest_of(spec) : NULL;
+    if (!now) {
+        answer("error", "hjhost: malformed reload command");
+        return;
+    }
+    int library = *now >= 0 && strcmp(libraries[*now].path, path) == 0 ? *now : load_library(path);
+    if (library < 0) {
+        answer("error", "%s", dlerror());
+        return;
+    }
+    bool ours = false;
+    for (char *line; library != *now && *now >= 0 && rest && (line = strsep(&rest, "\n"));) {
+        const Library *old = &libraries[*now], *new = &libraries[library];
+        size_t from, to, size;
+        if (strncmp(line, "from ", 5) == 0) ours = strcmp(line + 5, old->path) == 0;
+        if (!ours || !old->base || !new->base || sscanf(line, "%zx %zx %zx", &from, &to, &size) != 3) continue;
+        bool changed = false;
+        for (size_t i = 0; from != (size_t)-1 && i < size && !changed; i++) changed = old->base[from + i] != loaded_byte(old, old->base + from + i);
+        if (changed) memcpy(new->base + to, old->base + from, size);
+        else for (size_t i = 0; i < size; i++) new->base[to + i] = loaded_byte(new, new->base + to + i); // it may be an old build used again
+    }
+    *now = library;
+    answer("ok", "");
+}
+#endif
+
+static void use(char *paths)
+{
+    for (char *path = strtok(paths, "\n"); path; path = strtok(NULL, "\n")) {
+#ifdef __linux__
+        char *tab = *path == '=' ? strchr(path, '\t') : NULL;
+        if (tab) {
+            *tab = '\0';
+            int library = load_library(tab + 1);
+            if (library >= 0) {
+                *newest_of(path + 1) = library;
+                continue;
+            }
+        } else
+#endif
+        if (dlopen(path, RTLD_NOW | RTLD_GLOBAL)) continue;
+        answer("error", "%s", dlerror());
+        return;
+    }
     answer("ok", "");
 }
 
@@ -610,6 +710,9 @@ int main(void)
         if (strcmp(tag, "view") != 0 && strcmp(tag, "read") != 0) end_viewer();
         if (strcmp(tag, "run") == 0) run(payload);
         else if (strcmp(tag, "use") == 0) use(payload);
+#ifdef __linux__
+        else if (strcmp(tag, "reload") == 0) reload(payload);
+#endif
         else if (strcmp(tag, "test") == 0) test(payload);
         else if (strcmp(tag, "keep") == 0) keep(payload);
         else if (strcmp(tag, "read") == 0) read_memory(payload);

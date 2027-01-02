@@ -59,7 +59,8 @@ def test_header_library_is_built_once_and_cached(kernel, start_c, compiler, tmp_
     assert other.ok('printf("%d\\n", twice(21));').stdout == "42\n"
 
 
-def test_changed_header_is_built_again_by_a_new_host(kernel, tmp_path):
+def test_changed_header_is_built_again_and_the_host_stays(kernel, tmp_path):
+    """More in test_reload.py."""
     write_header(tmp_path)
     kernel.ok(use_twice(tmp_path), "twice")
     kernel.ok("#include <stdio.h>\nint counter;", "counter")
@@ -67,14 +68,22 @@ def test_changed_header_is_built_again_by_a_new_host(kernel, tmp_path):
     write_header(tmp_path, factor=3)
     cell = kernel.ok(use_twice(tmp_path), "twice")
     assert "(built twice.h)" in cell.stdout
-    assert "a new host process loads them" in cell.stderr
-    assert kernel.ok('printf("%d %d\\n", twice(21), counter);').stdout == "63 0\n"
+    assert "(twice.h changed on disk: it is built again in " in cell.stderr and "new host" not in cell.stderr
+    assert kernel.ok('printf("%d %d\\n", twice(21), counter);').stdout == "63 1\n"
 
 
 def test_library_built_elsewhere(kernel, answer_library):
     kernel.ok(f"//%use: {answer_library}\n#include <stdio.h>\nint answer(void);", "answer")
     assert kernel.ok('printf("%d\\n", answer());').stdout == "42\n"
     assert kernel.ok('int main(void) { printf("%d\\n", answer()); return 0; }').stdout == "42\n"
+
+
+def test_library_built_elsewhere_changes(kernel, answer_library):
+    kernel.ok(f"//%use: {answer_library}\n#include <stdio.h>\nint answer(void);\nint counter;", "answer")
+    kernel.ok("counter++;")
+    os.utime(answer_library, ns=(1, 1))
+    assert "changed on disk, and the host still has the one from before: restart the kernel" in kernel.ok("counter++;").stderr
+    assert kernel.ok('printf("%d", counter);').stdout == "2" and kernel.ok("counter++;").stderr == ""
 
 
 def test_only_a_changed_list_starts_a_new_host(kernel, answer_library, tmp_path):

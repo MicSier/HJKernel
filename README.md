@@ -239,15 +239,29 @@ links it, and the host loads it when it starts, so cells compile only notebook c
 | --- | --- |
 | `//%use: gmp` | a library of the system, `libgmp.so`, with the compiler flags pkg-config gives for it |
 | `//%use: build/libfoo.so` | a library built elsewhere |
-| `//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION` | a single-header library: its implementation, built once with `cc -O2` into `~/.cache/hjkernel/` (`$XDG_CACHE_HOME/hjkernel/`) and found there again by a hash of the header, the macro and the libraries listed before it |
+| `//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION` | a single-header library: its implementation, built once with `cc -O2` into `~/.cache/hjkernel/` (`$XDG_CACHE_HOME/hjkernel/`) and found there again by a hash of the header, the files it includes, the macro and the libraries listed before it |
 
 Paths are relative to the notebook's folder; a header is also looked for in the `-I` folders of
 `//%cflags:` lines. Cells include the header without the macro. A library comes after the libraries it
 needs, e.g. `//%use: gmp` before `//%use: cymcalc.h ...`. When the list changes, a new host process starts
 with the new libraries, so globals start again from their initializers, and the cell says so. Building
 and finding libraries prints nothing, so stored outputs do not depend on the cache; `//%time` shows the
-time and whether a library was built or taken from the cache. A changed header is built again; a file that
-the header includes is not watched.
+time and whether a library was built or taken from the cache.
+
+**Editing a header while the notebook runs.** Save `cymcalc.h` in your editor and run any cell: when the header of an `impl=`
+line changed, or a file it includes, the kernel builds the library again, says so, and runs the cell with it. The host process
+stays, and with it the notebook's globals and everything they point to.
+
+- The library's own globals, those in functions too, keep their values, unless their type or initializer changed in
+  the header: those start again, and the message names them. A global that nothing had changed takes the new header's
+  initializer. A pointer to one of the library's globals still points to the old one.
+- If the header does not build, the cell shows the compiler's message and does not run. The next cell tries again.
+- `//%undo` takes back what cells did, not the edit: the state of before runs on with the library of now.
+- States kept for `//%from:` cells go, as they are processes with the old library: run the named cell again.
+
+Headers without a `//%use:` line need none of this, as every cell compiles the definitions. A library built elsewhere
+(`//%use: build/libfoo.so`) stays as it was loaded: the kernel tells you when its file changed, and a restart loads the new one.
+Each build stays in `~/.cache/hjkernel/`, a folder you may delete while no kernel runs.
 
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
@@ -438,6 +452,11 @@ stay, and writes the program anew. Reload the notebook in JupyterLab afterwards 
   side, `--take rsrg_ising.ipynb` the notebook's. Running and saving a notebook is no change, only editing its cells is.
 - Without the notebook, `hj sync rsrg_ising.c` makes one, without outputs.
 
+**From JupyterLab's menu.** After `pip install ./tools/nbconvert` in Jupyter's Python environment, and a restart of JupyterLab,
+File > Save and Export Notebook As > Executable Script downloads the same file, and `jupyter nbconvert --to script` writes
+it. A notebook that `hj` refuses shows the reason instead. The package asks the `hj` next to the notebook's kernel, so it
+need not be installed again after `./nob`. `build/hj print` writes the program to the terminal.
+
 `hj` writes nothing, and names the cell, where the program would differ: a `return` before the last cell, `//%undo`, a
 macro that a later definition cell defines under a name already used, or a name that two cells use differently and a scope
 cannot separate. Rename it. It also leaves a `.c` file alone that it did not write.
@@ -446,6 +465,36 @@ Not in the program, but in it as comments: tests, cells with `//%from:` or `//%r
 and cells that do not build. Differences that remain: a cell that fails while it runs, as a failed `HJ_CHECK` does, stops
 Run All but not the program, and `cc` compiles what TinyCC compiled in the notebook. Only on
 Linux.
+
+### A notebook as a library: `hj export` and `hj import`
+
+```
+build/hj export rsrg_ising.ipynb    # writes rsrg_ising.h
+```
+
+The header has the notebook's definition cells in the style of `cymcalc.h` and `nob.h`. Define
+`RSRG_ISING_IMPLEMENTATION` before the `#include` in one C file, and only include it in the others; its first lines say how to
+compile. In another notebook:
+
+```c
+//%use: gmp
+//%use: rsrg_ising.h impl=RSRG_ISING_IMPLEMENTATION
+#include "rsrg_ising.h"
+```
+
+What users of the library see is up to you, as in any C file:
+
+- **Functions** that are not `static` are declared in the header by themselves. `static` ones stay private. When all are static,
+  `hj` says so and writes nothing.
+- **Types, macros and `extern` globals** go into the header when their cell has a line `//%header`. Those cells come first, so they
+  must compile without the others. A function whose types are in no such cell is not declared, and `hj` names it.
+- Statement cells, tests, and what is only for the kernel (`//%whos`, `//%view`) stay out.
+- Single headers of `//%use:` lines bring their implementation along: `CYMCALC_IMPLEMENTATION` must not be defined elsewhere in the
+  same program, unless `RSRG_ISING_NO_CYMCALC_IMPLEMENTATION` is defined with `RSRG_ISING_IMPLEMENTATION`.
+
+`hj import rsrg_ising.h` puts edits made in the library back into the notebook, with the rules of `hj sync`: only changed cells
+change, outputs stay, `//%%` starts a new cell, a slip or changes on both sides change nothing (`--take` picks a side). The program
+`rsrg_ising.c` follows if there is one. The declarations and the lines around the cells are written by `hj`.
 
 ### Testing notebooks in CI: `tools/hj_test.py`
 
@@ -620,6 +669,7 @@ are not read, as their debug information needs relocating.
 
 ```bash
 pip install jupyter_client nbclient pytest vl-convert-python   # the last only to check Vega-Lite
+pip install ./tools/nbconvert   # the export from JupyterLab's menu
 ./nob test                 # builds, then runs every test
 ./nob test -k undo         # arguments after "test" go to pytest: here only the tests named *undo*
 ./nob test --sanitize      # the same tests against a build with AddressSanitizer and UBSan
@@ -649,11 +699,14 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
 | [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
+| [test_reload.py](tests/test_reload.py) | headers of `//%use:` lines edited while the notebook runs: new code with the values of before, included files, changed types and initializers, libraries on top of others, going back, `//%undo`, crashes, headers that do not build |
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edits in the program back into the notebook, new, removed and moved cells, both sides changed, slips that change nothing; round trips of the examples and RG's notebook byte for byte; damaged notebooks |
+| [test_library.py](tests/test_library.py) | `hj export` and `hj import`: libraries used by applications of two files and by notebooks, public and private functions, types outside the header cells, libraries that display, single headers once; edits back into the notebook, both sides changed, slips that change nothing; RG's notebook as a library |
+| [test_nbconvert.py](tests/test_nbconvert.py) | `tools/nbconvert`: the export is the file of `hj sync`, for the examples and RG's notebook; the reason when there is none; other C kernels keep Jupyter's own export; `hj print` |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb`, `state.ipynb` and `watch.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |
