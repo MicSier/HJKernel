@@ -62,7 +62,7 @@ jobs:
 
       # vl-convert-python renders the Vega-Lite of interactive figures, as a check that it is valid
       - name: Install jupyter_client, nbclient, pytest and vl-convert-python
-        run: python -m pip install jupyter_client nbclient pytest vl-convert-python
+        run: python -m pip install jupyter_client nbclient pytest vl-convert-python ./tools/nbconvert
 
       - name: Show tool versions
         run: |
@@ -97,7 +97,7 @@ jobs:
 
       # Arch's Python does not take pip install, so a virtual environment as in docs/arch.md.
       - name: Install jupyter_client, nbclient, pytest and vl-convert-python
-        run: python -m venv /venv && /venv/bin/pip install jupyter_client nbclient pytest vl-convert-python
+        run: python -m venv /venv && /venv/bin/pip install jupyter_client nbclient pytest vl-convert-python ./tools/nbconvert
 
       - name: Show tool versions
         run: |
