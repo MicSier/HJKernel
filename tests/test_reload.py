@@ -169,8 +169,8 @@ def test_tests_and_copies(lib, kernel):
 
 def test_a_cells_function_of_the_same_name(lib, kernel):
     """The library calls its own functions, before and after a change."""
-    lib.write(("int count(void) {", "int helper(void) { return 7; }\nint count(void) {"), ("return factor * PART;", "return helper();"))
-    kernel.ok("static int helper(void) { return 8; }\nint mine_too(void) { return helper(); }", "helper")
+    lib.write(("int value(void) {", "int helper(void) { return 7; }\nint value(void) {"), ("return factor * PART;", "return helper();"))
+    kernel.ok("int helper(void) { return 8; }\nint mine_too(void) { return helper(); }", "helper")
     assert kernel.ok('printf("%d %d", value(), mine_too());').stdout == "7 8"
 
 
