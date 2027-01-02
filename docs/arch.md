@@ -16,6 +16,7 @@ mkdir -p ~/src && cd ~/src
 git clone https://github.com/MicSier/HJKernel
 git clone https://github.com/MicSier/RG
 cd HJKernel && cc -o nob nob.c && ./nob && ./nob install
+pip install ./tools/nbconvert   # JupyterLab's export as a script gives a C program
 ```
 
 `./nob install` registers the kernel as "C" in `~/.local/share/jupyter/kernels/c`, pointing at this
