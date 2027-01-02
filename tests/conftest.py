@@ -25,6 +25,16 @@ BRIDGE = os.path.join(BUILD, "HJNKernel" + EXE)
 CKERNEL = os.path.join(BUILD, "ckernel" + EXE)
 
 
+def committed(folder, name):
+    """The text of folder/name as last committed, so that outputs saved while trying a notebook in JupyterLab, or edits to
+    it, do not count; from the disk when git does not have it (a source archive)."""
+    r = subprocess.run(["git", "-C", folder, "show", f"HEAD:./{name}"], capture_output=True, text=True, encoding="utf-8")
+    if r.returncode == 0:
+        return r.stdout
+    with open(os.path.join(folder, name), encoding="utf-8") as f:
+        return f.read()
+
+
 class Cell:
     """One run of a cell: its execute_reply and its IOPub messages between busy and idle (all: with them)."""
 

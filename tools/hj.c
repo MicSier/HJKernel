@@ -1,6 +1,17 @@
-// hj: a notebook as a C program.
+// hj: a notebook as a C program, and back.
 //
-//     hj sync notebook.ipynb        writes notebook.c next to it, and says how to compile it
+//     hj sync notebook.ipynb        (or notebook.c: the two are a pair)
+//
+// writes notebook.c next to the notebook, and says how to compile it. Once there, it may be edited: hj sync then
+// puts the edits into the notebook's cells, whose outputs stay, and writes the program anew. The first line of the
+// program has a checksum of the rest, which tells whether it was edited, and of which notebook it is: when both
+// have changed, hj says which cells differ and changes nothing, until told whose changes to take:
+//
+//     hj sync --take notebook.c     (or notebook.ipynb)
+//
+// Without the notebook, hj sync notebook.c makes one. In the program, a cell starts at its marker,
+// "//%% <place in the notebook> id=<id>"; a line "//%%" or "//%% [markdown]" starts a new one, a marker taken away with what
+// is under it takes the cell away, and cells that swap places do so in the notebook too.
 //
 // The program does what the kernel does when it restarts and runs all cells: the definition cells stand at
 // file scope in notebook order, and main() runs the statement cells one after the other, as they are written
@@ -30,11 +41,16 @@ typedef struct {
     char *own;                 // its names that are not globals in the kernel, a line each, or NULL
     char *macros;              // its macros that the kernel keeps to the cell, a line each, or NULL
     const char *why;           // for KERNEL_ONLY, or NULL
+    char *error;               // the compiler's, when it does not build
     bool code, scope, globals, in_main;
+    size_t start, end, source, source_end; // in the notebook file: the cell, its source
+    size_t place;              // the number in its marker, 0: none
+    bool active;               // from a program: not a comment there
 } Cell;
 typedef struct { Cell *items; size_t count, capacity; } Cells;
 
 static FILE *say; // the terminal: stdout itself is closed to the kernel's frames
+static String_Builder changes = {0}; // what becomes of the notebook's cells, to say once it is done
 
 // ---- Notebook files: as much JSON as they need ----
 
@@ -134,20 +150,32 @@ static bool json_key(Json *j, bool *first, String_Builder *key)
     return j->ok;
 }
 
-static void read_cell(Json *j, Cells *cells)
+typedef struct {
+    String_Builder file;
+    size_t open, close; // the cells' brackets: after the first, at the last
+    Cells cells;
+} Notebook;
+
+static void read_cell(Json *j, const char *file, Cells *cells)
 {
     String_Builder key = {0}, type = {0}, id = {0}, text = {0};
+    json_next(j);
+    Cell c = { .start = (size_t)(j->p - file) };
     for (bool first = true; json_key(j, &first, &key);) {
         if (strcmp(key.items, "cell_type") == 0) {
             json_string(j, &type);
         } else if (strcmp(key.items, "id") == 0) {
             json_string(j, &id);
-        } else if (strcmp(key.items, "source") == 0 && json_take(j, '[')) { // lines
-            if (json_take(j, ']')) continue;
-            do json_string(j, &text); while (j->ok && json_take(j, ','));
-            if (!json_take(j, ']')) j->ok = false;
-        } else if (strcmp(key.items, "source") == 0) {
-            json_string(j, &text);
+        } else if (strcmp(key.items, "source") == 0) { // a string, or an array of them
+            json_next(j);
+            c.source = (size_t)(j->p - file);
+            if (!json_take(j, '[')) {
+                json_string(j, &text);
+            } else if (!json_take(j, ']')) {
+                do json_string(j, &text); while (j->ok && json_take(j, ','));
+                if (!json_take(j, ']')) j->ok = false;
+            }
+            c.source_end = (size_t)(j->p - file);
         } else {
             json_skip(j, 0);
         }
@@ -156,37 +184,76 @@ static void read_cell(Json *j, Cells *cells)
     sb_append_null(&type);
     sb_append_null(&id);
     sb_append_null(&text);
-    Cell c = { .id = id.items, .text = text.items, .code = strcmp(type.items, "code") == 0,
-               .kind = strcmp(type.items, "markdown") == 0 ? MARKDOWN : RAW };
+    c.end = (size_t)(j->p - file);
+    c.id = id.items, c.text = text.items, c.code = strcmp(type.items, "code") == 0;
+    c.kind = strcmp(type.items, "markdown") == 0 ? MARKDOWN : RAW;
+    if (c.source == 0) j->ok = false;
     da_append(cells, c);
     sb_free(key);
     sb_free(type);
 }
 
-static bool read_notebook(const char *path, Cells *cells)
+// The notebook in nb->file.
+static bool parse_notebook(Notebook *nb)
 {
-    String_Builder file = {0}, key = {0};
-    if (!read_entire_file(path, &file)) {
-        fprintf(stderr, "hj: cannot read %s\n", path);
-        return false;
-    }
-    Json j = { file.items, file.items + file.count, true };
+    String_Builder key = {0};
+    Json j = { nb->file.items, nb->file.items + nb->file.count, true };
     bool found = false;
     for (bool first = true; json_key(&j, &first, &key);) {
-        if (strcmp(key.items, "cells") != 0) { json_skip(&j, 0); continue; }
+        if (strcmp(key.items, "cells") != 0 || found) { json_skip(&j, 0); continue; }
         found = true;
         if (!json_take(&j, '[')) { j.ok = false; break; }
-        if (json_take(&j, ']')) continue;
-        do read_cell(&j, cells); while (j.ok && json_take(&j, ','));
-        if (!json_take(&j, ']')) j.ok = false;
+        nb->open = (size_t)(j.p - nb->file.items);
+        if (json_next(&j) != ']')
+            do read_cell(&j, nb->file.items, &nb->cells); while (j.ok && json_take(&j, ','));
+        if (json_next(&j) != ']') { j.ok = false; break; }
+        nb->close = (size_t)(j.p++ - nb->file.items);
     }
-    if (!j.ok || !found) fprintf(stderr, "hj: %s is not a notebook (nbformat 4)\n", path);
-    sb_free(file);
     sb_free(key);
     return j.ok && found;
 }
 
+static bool read_notebook(const char *path, Notebook *nb)
+{
+    if (!read_entire_file(path, &nb->file)) {
+        fprintf(stderr, "hj: cannot read %s\n", path);
+        return false;
+    }
+    if (parse_notebook(nb)) return true;
+    fprintf(stderr, "hj: %s is not a notebook (nbformat 4)\n", path);
+    return false;
+}
+
+// A cell's text as Jupyter writes it: an array of lines, each with its newline.
+static void append_source(String_Builder *sb, const char *text)
+{
+    sb_append_cstr(sb, "[");
+    for (const char *line = text; *line;) {
+        size_t n = strcspn(line, "\n");
+        n += line[n] == '\n';
+        sb_appendf(sb, "%s\n    \"", line > text ? "," : "");
+        for (size_t i = 0; i < n; i++) {
+            const char *from = "\n\r\t\b\f\"\\", *to = "nrtbf\"\\", *at = strchr(from, line[i]);
+            if (at) sb_appendf(sb, "\\%c", to[at - from]);
+            else if ((unsigned char)line[i] < 32) sb_appendf(sb, "\\u%04x", line[i]);
+            else da_append(sb, line[i]);
+        }
+        sb_append_cstr(sb, "\"");
+        line += n;
+    }
+    sb_append_cstr(sb, *text ? "\n   ]" : "]");
+}
+
 // ---- What each cell is, and what keeps it from running in main() as it does in the kernel ----
+
+// A cell in a message: its place among all the notebook's cells, as in its marker, and its first line.
+static const char *which(const Cells *cells, size_t i)
+{
+    const char *line = cells->items[i].text + strspn(cells->items[i].text, " \t\n");
+    size_t n = strcspn(line, "\n"), shown = n;
+    if (n > 50) for (shown = 50; ((unsigned char)line[shown] & 0xC0) == 0x80;) shown--;
+    return temp_sprintf("cell %zu (%.*s%s)", i + 1, (int)shown, line, shown < n ? "..." : "");
+}
 
 static bool listed(const char *names, const char *word, size_t n)
 {
@@ -302,7 +369,7 @@ static bool classify(Cells *cells, const char *path)
         snprintf(cell_count, sizeof cell_count, "%zu", ++number);
         c->kind = KERNEL_ONLY;
         if (has_magic(c->text, "//%undo")) {
-            fprintf(stderr, "hj: %s: cell %zu: //%%undo takes back what the cell before it did, which a program cannot\n", path, number);
+            fprintf(stderr, "hj: %s: %s: //%%undo takes back what the cell before it did, which a program cannot\n", path, which(cells, i));
             return false;
         }
         choose_compiler(c->text);
@@ -314,7 +381,7 @@ static bool classify(Cells *cells, const char *path)
         Uses others = {0}, uses = {0};
         active_uses(id, &others);
         if (!resolve_uses(c->text, &others, &uses, &error)) {
-            fprintf(stderr, "hj: %s: cell %zu: %.*s\n", path, number, (int)error.count, error.items);
+            fprintf(stderr, "hj: %s: %s: %.*s\n", path, which(cells, i), (int)error.count, error.items);
             return false;
         }
         build_uses.count = 0;
@@ -355,7 +422,7 @@ static bool classify(Cells *cells, const char *path)
             set_cell_globals(id, cell_decls, cell_names);
         } else {
             c->why = built == CELL_PROGRAM ? "a program of its own" : "does not build";
-            if (built == CELL_FAILED) fprintf(say, "cell %zu does not build (%s): it is a comment in the program\n", number, first_error(&log));
+            if (built == CELL_FAILED) c->error = copy(first_error(&log));
         }
         sb_free(log);
         sb_free(error);
@@ -368,14 +435,13 @@ static bool classify(Cells *cells, const char *path)
 static bool compare_scopes(Cells *cells, const char *path)
 {
     bool ok = true;
-    size_t number = 0, last = 0;
+    size_t last = 0;
     for (size_t i = 0; i < cells->count; i++) if (cells->items[i].kind == STATEMENT) last = i;
     for (size_t i = 0; i < cells->count; i++) {
         Cell *c = &cells->items[i];
-        number += c->code;
         if (c->kind != STATEMENT) continue;
         if (i != last && uses_name(c->text, "return", 6)) {
-            fprintf(stderr, "hj: %s: cell %zu: its return ends the cell in the notebook, but would end the program: use if or break\n", path, number);
+            fprintf(stderr, "hj: %s: %s: its return ends the cell in the notebook, but would end the program: use if or break\n", path, which(cells, i));
             ok = false;
         }
         for (size_t k = i + 1; k < cells->count; k++) {
@@ -386,8 +452,8 @@ static bool compare_scopes(Cells *cells, const char *path)
                 sb_append_null(&names);
                 for (const char *n = names.items; *n; n += strcspn(n, "\n") + 1)
                     if (uses_name(c->text, n, strcspn(n, "\n"))) {
-                        fprintf(stderr, "hj: %s: cell %zu uses %.*s, which a later cell defines as a macro: rename one of them\n",
-                                path, number, (int)strcspn(n, "\n"), n);
+                        fprintf(stderr, "hj: %s: %s uses %.*s, which a later cell defines as a macro: rename one of them\n",
+                                path, which(cells, i), (int)strcspn(n, "\n"), n);
                         ok = false;
                     }
                 sb_free(names);
@@ -399,8 +465,8 @@ static bool compare_scopes(Cells *cells, const char *path)
                 macro_names(later->text, false, &theirs);
                 sb_append_null(&theirs);
                 if (!listed(theirs.items, n, strcspn(n, "\n"))) {
-                    fprintf(stderr, "hj: %s: cell %zu defines the macro %.*s for itself, and a later cell uses that name: rename one of them\n",
-                            path, number, (int)strcspn(n, "\n"), n);
+                    fprintf(stderr, "hj: %s: %s defines the macro %.*s for itself, and a later cell uses that name: rename one of them\n",
+                            path, which(cells, i), (int)strcspn(n, "\n"), n);
                     ok = false;
                 }
                 sb_free(theirs);
@@ -408,8 +474,8 @@ static bool compare_scopes(Cells *cells, const char *path)
             for (const char *n = c->own; *n; n += strcspn(n, "\n") + 1) {
                 if (c->scope || !uses_name(later->text, n, strcspn(n, "\n"))) continue;
                 if (!c->globals) { c->scope = true; continue; }
-                fprintf(stderr, "hj: %s: cell %zu keeps %.*s to itself, and a later cell uses that name: rename one of them\n",
-                        path, number, (int)strcspn(n, "\n"), n);
+                fprintf(stderr, "hj: %s: %s keeps %.*s to itself, and a later cell uses that name: rename one of them\n",
+                        path, which(cells, i), (int)strcspn(n, "\n"), n);
                 ok = false;
                 break;
             }
@@ -530,11 +596,284 @@ static void write_program(Cells *cells, const char *name, String_Builder *out)
     sb_free(body);
 }
 
-static bool sync_notebook(const char *path)
+// The program of the cells, as text; false with a message when there is none.
+static bool make_program(Cells *cells, const char *path, const char *name, String_Builder *text)
 {
-    size_t n = strlen(path);
-    if (n < 7 || strcmp(path + n - 6, ".ipynb") != 0) {
-        fprintf(stderr, "hj: %s: only from .ipynb to .c so far\n", path);
+    static char first_cc[sizeof session_cc];
+    if (!*first_cc) strcpy(first_cc, session_cc);
+    strcpy(session_cc, first_cc); // a notebook's //%cc: line may have changed it
+    while (defs.count > 0) remove_def(temp_sprintf("%s", defs.items[0].id));
+    while (cell_globals.count > 0) set_cell_globals(temp_sprintf("%s", cell_globals.items[0].id), NULL, NULL);
+    if (!classify(cells, path) || !compare_scopes(cells, path)) return false;
+    write_program(cells, name, text);
+    return true;
+}
+
+// ---- The way back ----
+
+// "//%% 7 [markdown] id=f3abb969 (why)", indented or not: a marker, into c.
+static bool read_marker(String_View line, Cell *c)
+{
+    char text[256], id[80] = "";
+    line = sv_trim(line);
+    if (!sv_starts_with(line, sv_from_cstr("//%%")) || (line.count > 4 && !isspace((unsigned char)line.data[4]))) return false;
+    snprintf(text, sizeof text, SV_Fmt, SV_Arg(line));
+    *c = (Cell){ .kind = strstr(text, " [markdown]") ? MARKDOWN : strstr(text, " [raw]") ? RAW : KERNEL_ONLY };
+    c->code = c->kind == KERNEL_ONLY;
+    c->active = c->code && !strstr(text, " [kernel]");
+    sscanf(text, "//%%%% %zu", &c->place);
+    const char *at = strstr(text, " id=");
+    if (at) sscanf(at, " id=%79[A-Za-z0-9_-]", id);
+    c->id = copy(id);
+    return true;
+}
+
+// A line of a cell in the program without what hj added: "static/*hj*/ " and " = {0}/*hj*/", with any spaces.
+static void append_without_additions(String_Builder *sb, String_View line)
+{
+    size_t from = sb->count;
+    if (line.count > 0) sb_append_buf(sb, line.data, line.count);
+    for (size_t i = from; i + 6 <= sb->count; i++) {
+        if (memcmp(sb->items + i, "/*hj*/", 6) != 0) continue;
+        size_t a = i, b = i + 6;
+        while (a > from && isspace((unsigned char)sb->items[a - 1])) a--;
+        if (a >= from + 6 && memcmp(sb->items + a - 6, "static", 6) == 0) {
+            a -= 6;
+            if (b < sb->count && sb->items[b] == ' ') b++;
+        } else {
+            for (const char *p = "}0{="; *p; p++) {
+                while (a > from && isspace((unsigned char)sb->items[a - 1])) a--;
+                if (a > from && sb->items[a - 1] == *p) a--;
+            }
+            while (a > from && isspace((unsigned char)sb->items[a - 1])) a--;
+        }
+        memmove(sb->items + a, sb->items + b, sb->count - b);
+        sb->count -= b - a;
+        i = a > from ? a - 1 : a;
+        if (i < from) i = from;
+    }
+}
+
+// The text of a cell from its lines in the program.
+static char *cell_text(const Cell *c, const String_View *lines, size_t count)
+{
+    String_Builder sb = {0};
+    if (count > 0 && sv_trim(lines[count - 1]).count == 0) count--; // the empty line after each cell
+    size_t first = 0;
+    if (c->active && count >= 2 && sv_eq(sv_trim(lines[0]), sv_from_cstr("{ //hj")) && sv_eq(sv_trim(lines[count - 1]), sv_from_cstr("} //hj")))
+        first++, count--;
+    for (size_t i = first; i < count; i++) {
+        String_View line = lines[i];
+        if (i > first) sb_append_cstr(&sb, "\n");
+        if (!c->active) {
+            String_View trimmed = sv_trim_left(line);
+            if (sv_starts_with(trimmed, sv_from_cstr("//"))) {
+                line = sv_from_parts(trimmed.data + 2, trimmed.count - 2);
+                if (line.count > 0 && line.data[0] == ' ') line.data++, line.count--;
+            }
+            if (line.count > 0) sb_append_buf(&sb, line.data, line.count);
+        } else if (sv_starts_with(line, sv_from_cstr("//%%%"))) { // a line that looked like a marker
+            sb_append_cstr(&sb, "//%");
+            sb_append_buf(&sb, line.data + 4, line.count - 4);
+        } else {
+            append_without_additions(&sb, line);
+        }
+    }
+    sb_append_null(&sb);
+    return sb.items;
+}
+
+typedef struct { String_View *items; size_t count, capacity; } Lines;
+
+// The cells of a program in the order of the file, text being all after its first line.
+static bool read_program(String_View text, const char *path, Cells *cells)
+{
+    Lines lines = {0};
+    while (text.count > 0) da_append(&lines, sv_chop_by_delim(&text, '\n'));
+    size_t n = lines.count, begin = 0, body = 0, end = n;
+    #define IS(i, what) ((i) < n && sv_starts_with(sv_trim(lines.items[i]), sv_from_cstr(what)))
+    while (begin < n && !(IS(begin, "#ifndef HJ_NO_MAIN") && IS(begin + 1, "int main(void)"))) begin++;
+    if (begin < n) body = begin + 2 + IS(begin + 2, "{");
+    while (end > body && sv_trim(lines.items[end - 1]).count == 0) end--;
+    bool ends = begin < n && end >= body + 3 && IS(end - 1, "#endif") && IS(end - 2, "}") && IS(end - 3, "return 0;");
+    if (!ends) {
+        fprintf(stderr, "hj: %s: the lines around main() are hj's own, from \"#ifndef HJ_NO_MAIN\" to \"{\" and from \"return 0;\" to \"#endif\": "
+                        "put them back, and code only between markers\n", path);
+        da_free(lines);
+        return false;
+    }
+    end -= 3;
+    #undef IS
+    bool ok = true;
+    Cell cell, next;
+    bool in_cell = false;
+    for (size_t i = 0, first = 0; i <= end && ok; i++) {
+        bool marker = i < end && (i < begin || i >= body) && read_marker(lines.items[i], &next);
+        if (marker || i == begin || i == end) { // a cell ends here
+            if (in_cell) {
+                cell.text = cell_text(&cell, lines.items + first, i - first);
+                cell.in_main = i > begin;
+                da_append(cells, cell);
+            }
+            in_cell = marker;
+            if (marker) cell = next, first = i + 1;
+            if (i == begin) i = body - 1;
+            continue;
+        }
+        String_View line = sv_trim(lines.items[i]);
+        if (in_cell || line.count == 0) continue;
+        bool ours = i < begin && (sv_starts_with(line, sv_from_cstr("//")) || (sv_starts_with(line, sv_from_cstr("#define ")) && memmem(line.data, line.count, "// for //%use:", 14)));
+        if (ours) continue;
+        fprintf(stderr, "hj: %s:%zu: this line is in no cell: put a line //%%%% before it, which starts one\n", path, i + 2);
+        ok = false;
+    }
+    da_free(lines);
+    return ok;
+}
+
+static Cell *find_cell(Cells *cells, const Cell *like)
+{
+    for (size_t i = 0; *like->id && i < cells->count; i++) if (strcmp(cells->items[i].id, like->id) == 0) return &cells->items[i];
+    if (*like->id || like->place == 0 || like->place > cells->count || *cells->items[like->place - 1].id) return NULL;
+    return &cells->items[like->place - 1]; // a notebook from before cells had ids
+}
+
+// The cells in notebook order. Definitions and main() each stay in the order of the file; the numbers of the markers say
+// how the two go together. A cell without a number, or out of its order, follows the one before it in the file.
+static void order_cells(Cells *cells)
+{
+    size_t n = cells->count;
+    size_t *length = calloc(n + 1, sizeof *length), *before = calloc(n + 1, sizeof *before);
+    bool *fixed = calloc(n + 1, sizeof *fixed);
+    for (int part = 0; part < 2; part++) { // the longest run of rising numbers keeps its places
+        size_t best = n;
+        for (size_t i = 0; i < n; i++) {
+            Cell *c = &cells->items[i];
+            if (c->in_main != (part == 1) || c->place == 0) continue;
+            length[i] = 1, before[i] = n;
+            for (size_t k = 0; k < i; k++)
+                if (cells->items[k].in_main == c->in_main && cells->items[k].place > 0 && cells->items[k].place < c->place && length[k] + 1 > length[i])
+                    length[i] = length[k] + 1, before[i] = k;
+            if (best == n || length[i] > length[best]) best = i;
+        }
+        for (; best < n; best = before[best]) fixed[best] = true;
+    }
+    Cells out = {0};
+    size_t *groups = calloc(n + 1, sizeof *groups), count = 0; // where each fixed cell with its followers starts
+    for (size_t i = 0; i < n; i++) if (fixed[i] || i == 0) groups[count++] = i;
+    groups[count] = n;
+    for (size_t taken = 0; taken < count; taken++) {
+        size_t next = count;
+        for (size_t g = 0; g < count; g++) {
+            if (groups[g] == (size_t)-1) continue;
+            size_t a = groups[g], b = next < count ? groups[next] : 0;
+            size_t pa = fixed[a] ? cells->items[a].place : 0, pb = next < count && fixed[b] ? cells->items[b].place : 0;
+            if (next == count || pa < pb) next = g;
+        }
+        size_t i = groups[next];
+        do da_append(&out, cells->items[i]); while (++i < n && !fixed[i]);
+        groups[next] = (size_t)-1;
+    }
+    free(length), free(before), free(fixed), free(groups);
+    da_free(*cells);
+    *cells = out;
+}
+
+// The notebook file with these cells in place of its own: those it has keep all but a changed source.
+static void write_notebook(const Notebook *nb, Cells *cells, String_Builder *out)
+{
+    const Cells *old = &nb->cells;
+    const char *file = nb->file.items;
+    bool ids = old->count == 0;
+    for (size_t i = 0; i < old->count; i++) ids |= *old->items[i].id != '\0';
+    sb_append_buf(out, file, nb->open);
+    if (cells->count > 0) sb_append_cstr(out, "\n  ");
+    for (size_t i = 0; i < cells->count; i++) {
+        Cell *c = &cells->items[i], *was = c->start ? c : NULL;
+        if (i > 0) sb_append_cstr(out, ",\n  ");
+        if (was && c->source_end) {
+            sb_append_buf(out, file + c->start, c->source - c->start);
+            append_source(out, c->text);
+            sb_append_buf(out, file + c->source_end, c->end - c->source_end);
+        } else if (was) {
+            sb_append_buf(out, file + c->start, c->end - c->start);
+        } else {
+            sb_appendf(out, "{\n   \"cell_type\": \"%s\",\n", c->code ? "code" : c->kind == MARKDOWN ? "markdown" : "raw");
+            if (c->code) sb_append_cstr(out, "   \"execution_count\": null,\n");
+            if (ids) sb_appendf(out, "   \"id\": \"%s\",\n", c->id);
+            sb_append_cstr(out, "   \"metadata\": {},\n");
+            if (c->code) sb_append_cstr(out, "   \"outputs\": [],\n");
+            sb_append_cstr(out, "   \"source\": ");
+            append_source(out, c->text);
+            sb_append_cstr(out, "\n  }");
+        }
+    }
+    sb_append_cstr(out, cells->count > 0 ? "\n " : "");
+    sb_append_buf(out, file + nb->close, nb->file.count - nb->close);
+}
+
+// Matches the program's cells with the notebook's, and notes what changes.
+static void match_cells(Notebook *nb, Cells *cells)
+{
+    bool *taken = calloc(nb->cells.count + 1, sizeof *taken);
+    size_t last = 0;
+    bool moved = false;
+    for (size_t i = 0; i < cells->count; i++) {
+        Cell *c = &cells->items[i], *old = find_cell(&nb->cells, c);
+        size_t at = old ? (size_t)(old - nb->cells.items) : 0;
+        if (!old || taken[at] || old->code != c->code || (!c->code && old->kind != c->kind)) { // new, or a copy of another
+            if (old || !*c->id) {
+                uint64_t h = fnv1a(fnv1a(nanos_since_unspecified_epoch(), c->text, strlen(c->text)), &i, sizeof i);
+                free(c->id);
+                c->id = copy(temp_sprintf("%08x", (unsigned)(h ^ h >> 32)));
+            }
+            if (nb->cells.count > 0) sb_appendf(&changes, "  new: %s\n", which(cells, i));
+            continue;
+        }
+        taken[at] = true;
+        moved |= at < last;
+        last = at;
+        bool same = strcmp(old->text, c->text) == 0;
+        c->start = old->start, c->end = old->end;
+        if (!same) c->source = old->source, c->source_end = old->source_end, sb_appendf(&changes, "  changed: %s\n", which(cells, i));
+    }
+    for (size_t i = 0; i < nb->cells.count; i++) if (!taken[i]) sb_appendf(&changes, "  removed: what was %s\n", which(&nb->cells, i));
+    if (moved) sb_appendf(&changes, "  cells changed places\n");
+    free(taken);
+}
+
+static bool same_cells(const Cells *a, const Cells *b)
+{
+    bool same = a->count == b->count;
+    for (size_t i = 0; same && i < a->count; i++)
+        same = strcmp(a->items[i].text, b->items[i].text) == 0 && strcmp(a->items[i].id, b->items[i].id) == 0 && a->items[i].code == b->items[i].code;
+    return same;
+}
+
+// Whole or not at all, and with the file's permissions.
+static bool replace_file(const char *path, const String_Builder *text)
+{
+    const char *partial = temp_sprintf("%s.hj-%d", path, (int)getpid());
+    struct stat st;
+    bool there = stat(path, &st) == 0;
+    bool ok = write_entire_file(partial, text->items, text->count) && (!there || chmod(partial, st.st_mode & 07777) == 0) && rename(partial, path) == 0;
+    if (!ok) {
+        fprintf(stderr, "hj: cannot write %s\n", path);
+        unlink(partial);
+    }
+    return ok;
+}
+
+#define SEED 14695981039346656037u
+static const char empty_notebook[] = "{\n \"cells\": [],\n \"metadata\": {\n  \"kernelspec\": {\n   \"display_name\": \"C\",\n   \"language\": \"c\",\n   \"name\": \"c\"\n  },\n"
+    "  \"language_info\": {\n   \"file_extension\": \".c\",\n   \"mimetype\": \"text/x-csrc\",\n   \"name\": \"c\"\n  }\n },\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
+
+// take: whose changes count when both files have some: 'c', 'n', or 0 for neither.
+static bool sync_pair(const char *path, char take)
+{
+    size_t n = strlen(path), dot = n > 6 && strcmp(path + n - 6, ".ipynb") == 0 ? n - 6 : n > 2 && strcmp(path + n - 2, ".c") == 0 ? n - 2 : 0;
+    if (dot == 0) {
+        fprintf(stderr, "hj: %s: a notebook's name ends in .ipynb, its program's in .c\n", path);
         return false;
     }
     const char *slash = strrchr(path, '/'), *file = slash ? slash + 1 : path;
@@ -542,56 +881,126 @@ static bool sync_notebook(const char *path)
         fprintf(stderr, "hj: cannot go to the folder of %s\n", path);
         return false;
     }
-    const char *name = copy(temp_sprintf("%.*s", (int)strlen(file) - 6, file)), *c_path = copy(temp_sprintf("%s.c", name));
-    Cells cells = {0};
-    if (!read_notebook(file, &cells) || !classify(&cells, file) || !compare_scopes(&cells, file)) return false;
+    const char *name = copy(temp_sprintf("%.*s", (int)(dot - (size_t)(file - path)), file));
+    const char *c_path = copy(temp_sprintf("%s.c", name)), *nb_path = copy(temp_sprintf("%s.ipynb", name));
+    bool have_c = file_exists(c_path) == 1, have_nb = file_exists(nb_path) == 1;
 
-    String_Builder text = {0}, program = {0}, old = {0}, command = {0}, log = {0};
-    write_program(&cells, name, &text);
-    sb_appendf(&program, "//%%hj: 1 %016llx\n", (unsigned long long)fnv1a(14695981039346656037u, text.items, text.count)); // tells an edit
-    sb_append_buf(&program, text.items, text.count);
-    append_command(&command, name, include_dir, NULL);
-    bool same = false;
-    if (file_exists(c_path) == 1) {
+    Notebook nb = {0};
+    String_Builder old = {0}, text = {0}, notebook = {0}, program = {0}, command = {0}, log = {0};
+    if (have_nb || !have_c) {
+        if (!read_notebook(nb_path, &nb)) return false;
+    } else {
+        sb_append_cstr(&nb.file, empty_notebook);
+        if (!parse_notebook(&nb)) return false;
+    }
+    unsigned long long sum = 0;
+    int after = 0;
+    bool edited = false;
+    if (have_c) {
         if (!read_entire_file(c_path, &old)) return false;
-        same = old.count == program.count && memcmp(old.items, program.items, old.count) == 0;
-        unsigned long long sum = 0;
-        int after = 0;
         sb_append_null(&old);
         old.count--;
-        bool ours = sscanf(old.items, "//%%hj: 1 %16llx%n", &sum, &after) == 1 && old.items[after] == '\n';
-        bool edited = ours && fnv1a(14695981039346656037u, old.items + after + 1, old.count - (size_t)after - 1) != sum;
-        if (!same && (!ours || edited)) {
-            fprintf(stderr, ours ? "hj: %s was edited since hj sync wrote it, and that would be lost: move it away first\n"
-                                 : "hj: %s is not from hj sync, and would be overwritten: move it away first\n", c_path);
+        if (sscanf(old.items, "//%%hj: 1 %16llx%n", &sum, &after) != 1 || old.items[after] != '\n') {
+            fprintf(stderr, have_nb ? "hj: %s is not from hj sync, and would be overwritten: move it away first\n"
+                                    : "hj: %s is not from hj sync: its first line is not \"//%%hj: 1 <checksum>\"\n", c_path);
+            return false;
+        }
+        after++;
+        edited = fnv1a(SEED, old.items + after, old.count - (size_t)after) != sum;
+    }
+
+    bool back = have_c && (!have_nb || take == 'c');
+    Cells from_c = {0};
+    if (have_c && edited && have_nb && !take) {
+        if (!make_program(&nb.cells, nb_path, name, &text)) return false;
+        back = fnv1a(SEED, text.items, text.count) == sum;
+        if (!back) {
+            if (!read_program(sv_from_parts(old.items + after, old.count - (size_t)after), c_path, &from_c)) return false;
+            fprintf(stderr, "hj: both %s and %s changed since the last hj sync. Cells that differ:", nb_path, c_path);
+            size_t differ = 0;
+            for (size_t i = 0; i < nb.cells.count; i++) {
+                bool same = false;
+                for (size_t k = 0; k < from_c.count && !same; k++)
+                    same = find_cell(&nb.cells, &from_c.items[k]) == &nb.cells.items[i] && strcmp(from_c.items[k].text, nb.cells.items[i].text) == 0;
+                if (!same) fprintf(stderr, "%s %zu", differ++ ? "," : "", i + 1);
+            }
+            fprintf(stderr, "%s\nNothing was changed. To keep one and lose the other's changes: hj sync --take %s, or --take %s\n",
+                    differ ? "" : " none of the notebook's, but cells were added or moved", shell_word(c_path), shell_word(nb_path));
             return false;
         }
     }
-    if (!same && !write_entire_file(c_path, program.items, program.count)) return false;
-    size_t code = 0, left = 0;
-    for (size_t i = 0; i < cells.count; i++) code += cells.items[i].code, left += cells.items[i].kind == KERNEL_ONLY && cells.items[i].why;
-    fprintf(say, "%s: %zu code cells%s", c_path, code, same ? ", unchanged" : "");
-    if (left) fprintf(say, ", %zu of them as comments, for the kernel only", left);
-    fprintf(say, "\n%.*s\n", (int)command.count, command.items);
 
-    // The cells built one by one; do they together?
-    command.count = 0;
-    append_command(&command, name, include_dir, temp_sprintf("%s/program", dir));
+    Cells *cells = &nb.cells;
+    if (back) { // the program's edits, into the notebook
+        if (!read_program(sv_from_parts(old.items + after, old.count - (size_t)after), c_path, &from_c)) return false;
+        order_cells(&from_c);
+        match_cells(&nb, &from_c);
+        write_notebook(&nb, &from_c, &notebook);
+        cells = &from_c;
+    }
+    text.count = 0;
+    if (!make_program(cells, back ? c_path : nb_path, name, &text)) {
+        if (back) fprintf(stderr, "hj: nothing was changed\n");
+        return false;
+    }
+    for (size_t i = 0; back && i < cells->count; i++) { // a slip in the program must not turn its cell into a comment
+        const Cell *c = &cells->items[i];
+        if (!c->active || !c->error) continue;
+        fprintf(stderr, "hj: %s: %s does not build: %s\nhj: nothing was changed\n", c_path, which(cells, i), c->error);
+        return false;
+    }
+    Cells again = {0}; // what is written must read back as the same cells
+    if (!read_program(sb_to_sv(text), c_path, &again)) return false;
+    order_cells(&again);
+    if (!same_cells(cells, &again)) {
+        fprintf(stderr, "hj: %s: its cells would not come back out of the program as they are. Nothing was changed; please report this\n", nb_path);
+        return false;
+    }
+
+    // The cells build one by one; do they together?
+    sb_appendf(&program, "//%%hj: 1 %016llx\n", (unsigned long long)fnv1a(SEED, text.items, text.count));
+    sb_append_buf(&program, text.items, text.count);
+    const char *scratch = temp_sprintf("%s/program", dir), *err = temp_sprintf("%s/cc.err", dir);
+    append_command(&command, name, include_dir, scratch);
     sb_append_null(&command);
+    bool same = have_c && old.count == program.count && memcmp(old.items, program.items, old.count) == 0;
+    if (!same && !replace_file(c_path, &program)) return false;
     Cmd cmd = {0};
     cmd_append(&cmd, "sh", "-c", command.items);
-    const char *err = temp_sprintf("%s/cc.err", dir);
     bool ok = cmd_run(&cmd, .stderr_path = err);
-    if (!ok && read_entire_file(err, &log))
-        fprintf(stderr, "hj: %s does not compile, though its cells do one by one:\n%.*s", c_path, (int)log.count, log.items);
     cmd_free(cmd);
+    if (!ok && read_entire_file(err, &log)) {
+        fprintf(stderr, "hj: %s does not compile, though its cells do one by one:\n%.*s", c_path, (int)log.count, log.items);
+        if (back) replace_file(c_path, &old); // the edits stay where they were
+        if (back) fprintf(stderr, "hj: nothing was changed\n");
+        return false;
+    }
+    bool same_nb = !back || (have_nb && notebook.count == nb.file.count && memcmp(notebook.items, nb.file.items, notebook.count) == 0);
+    if (!same_nb && !replace_file(nb_path, &notebook)) {
+        replace_file(c_path, &old);
+        return false;
+    }
+
+    size_t code = 0, left = 0;
+    for (size_t i = 0; i < cells->count; i++) code += cells->items[i].code, left += cells->items[i].kind == KERNEL_ONLY && cells->items[i].why;
+    if (!same_nb) fprintf(say, "%s: %s from %s\n%.*s", nb_path, have_nb ? "updated" : "written", c_path, (int)changes.count, changes.items ? changes.items : "");
+    fprintf(say, "%s: %zu code cells%s", c_path, code, same ? ", unchanged" : "");
+    if (left) fprintf(say, ", %zu of them as comments, for the kernel only", left);
+    for (size_t i = 0; i < cells->count; i++)
+        if (cells->items[i].error) fprintf(say, "\n  %s does not build: %s", which(cells, i), cells->items[i].error);
+    command.count = 0;
+    append_command(&command, name, include_dir, NULL);
+    fprintf(say, "\n%.*s\n", (int)command.count, command.items);
     return ok;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || strcmp(argv[1], "sync") != 0) {
-        fprintf(stderr, "usage: hj sync <notebook>.ipynb\n\nWrites <notebook>.c, a program that does what the notebook does when all its cells run.\n");
+    bool take = argc == 4 && strcmp(argv[2], "--take") == 0;
+    if ((argc != 3 && !take) || strcmp(argv[1], "sync") != 0 || (!take && argv[2][0] == '-')) {
+        fprintf(stderr, "usage: hj sync [--take] <notebook>.ipynb | <notebook>.c\n\n"
+                        "Keeps a notebook and its program together: writes <notebook>.c, which does what the notebook does when all its\n"
+                        "cells run, or puts the edits made there into the notebook. --take: this file's changes, when both have some.\n");
         return 2;
     }
     char self[sizeof include_dir - 16];
@@ -608,7 +1017,8 @@ int main(int argc, char **argv)
     snprintf(session_cc, sizeof session_cc, "%s", cc ? cc : on_path("tcc") ? "tcc" : "cc");
     snprintf(dir, sizeof dir, "%s/hj-%d", tmp ? tmp : "/tmp", (int)getpid());
     if (!mkdir_if_not_exists(dir)) return 1;
-    bool ok = sync_notebook(argv[2]);
+    const char *path = argv[argc - 1];
+    bool ok = sync_pair(path, !take ? 0 : strlen(path) > 2 && strcmp(path + strlen(path) - 2, ".c") == 0 ? 'c' : 'n');
     clean_scratch(true);
     fclose(say);
     fflush(stderr);
