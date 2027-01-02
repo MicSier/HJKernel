@@ -452,6 +452,36 @@ and cells that do not build. Differences that remain: a cell that fails while it
 Run All but not the program, and `cc` compiles what TinyCC compiled in the notebook. Only on
 Linux.
 
+### A notebook as a library: `hj export` and `hj import`
+
+```
+build/hj export rsrg_ising.ipynb    # writes rsrg_ising.h
+```
+
+The header has the notebook's definition cells in the style of `cymcalc.h` and `nob.h`. Define
+`RSRG_ISING_IMPLEMENTATION` before the `#include` in one C file, and only include it in the others; its first lines say how to
+compile. In another notebook:
+
+```c
+//%use: gmp
+//%use: rsrg_ising.h impl=RSRG_ISING_IMPLEMENTATION
+#include "rsrg_ising.h"
+```
+
+What users of the library see is up to you, as in any C file:
+
+- **Functions** that are not `static` are declared in the header by themselves. `static` ones stay private. When all are static,
+  `hj` says so and writes nothing.
+- **Types, macros and `extern` globals** go into the header when their cell has a line `//%header`. Those cells come first, so they
+  must compile without the others. A function whose types are in no such cell is not declared, and `hj` names it.
+- Statement cells, tests, and what is only for the kernel (`//%whos`, `//%view`) stay out.
+- Single headers of `//%use:` lines bring their implementation along: `CYMCALC_IMPLEMENTATION` must not be defined elsewhere in the
+  same program, unless `RSRG_ISING_NO_CYMCALC_IMPLEMENTATION` is defined with `RSRG_ISING_IMPLEMENTATION`.
+
+`hj import rsrg_ising.h` puts edits made in the library back into the notebook, with the rules of `hj sync`: only changed cells
+change, outputs stay, `//%%` starts a new cell, a slip or changes on both sides change nothing (`--take` picks a side). The program
+`rsrg_ising.c` follows if there is one. The declarations and the lines around the cells are written by `hj`.
+
 ### Testing notebooks in CI: `tools/hj_test.py`
 
 ```bash
@@ -660,6 +690,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edits in the program back into the notebook, new, removed and moved cells, both sides changed, slips that change nothing; round trips of the examples and RG's notebook byte for byte; damaged notebooks |
+| [test_library.py](tests/test_library.py) | `hj export` and `hj import`: libraries used by applications of two files and by notebooks, public and private functions, types outside the header cells, libraries that display, single headers once; edits back into the notebook, both sides changed, slips that change nothing; RG's notebook as a library |
 | [test_nbconvert.py](tests/test_nbconvert.py) | `tools/nbconvert`: the export is the file of `hj sync`, for the examples and RG's notebook; the reason when there is none; other C kernels keep Jupyter's own export; `hj print` |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |

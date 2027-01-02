@@ -711,6 +711,23 @@ static char *find_header(const char *file, const char *code)
     return path;
 }
 
+// The -I folders of the same lines, for what the header includes in turn.
+static void append_include_folders(Cmd *cmd, const char *code)
+{
+    for (size_t i = 0; i <= defs.count; i++) {
+        String_View rest = sv_from_cstr(i < defs.count ? defs.items[i].code : code), magic = sv_from_cstr("//%cflags:");
+        while (rest.count > 0) {
+            String_View line = next_line(&rest);
+            if (!sv_starts_with(line, magic)) continue;
+            line = sv_from_parts(line.data + magic.count, line.count - magic.count);
+            while ((line = sv_trim(line)).count > 0) {
+                String_View word = sv_chop_by_delim(&line, ' ');
+                if (sv_starts_with(word, sv_from_cstr("-I")) && word.count > 2) cmd_append(cmd, temp_sv_to_cstr(word));
+            }
+        }
+    }
+}
+
 static uint64_t fnv1a(uint64_t h, const void *data, size_t size)
 {
     for (size_t i = 0; i < size; i++) h = (h ^ ((const unsigned char *)data)[i]) * 1099511628211u;
@@ -747,7 +764,8 @@ static bool use_header(const char *file, const char *impl, const Uses *before, c
     const char *src = temp_sprintf("%s/use.c", dir), *partial = temp_sprintf("%s.%d", lib, (int)getpid());
     const char *program = temp_sprintf("#define %s\n#include \"%s\"\n", impl, header);
     Cmd cmd = {0};
-    cmd_append(&cmd, "cc", "-O2", "-shared", "-fPIC", temp_sprintf("-I%.*s", (int)(strrchr(header, '/') - header), header));
+    cmd_append(&cmd, "cc", "-O2", "-shared", "-fPIC", temp_sprintf("-I%.*s", (int)(strrchr(header, '/') - header), header), temp_sprintf("-I%s", include_dir)); // <hj.h>
+    append_include_folders(&cmd, code);
     for (size_t i = 0; i < before->count; i++) append_words(&cmd, before->items[i].cflags);
     cmd_append(&cmd, "-o", partial, temp_sprintf("-Wl,-soname,%s", strrchr(lib, '/') + 1), src);
     for (size_t i = 0; i < before->count; i++) cmd_append(&cmd, before->items[i].path);
@@ -1508,7 +1526,7 @@ static bool load_uses(String_Builder *error)
     free(all.items);
     if (!*host_uses) return true;
     String_Builder payload = {0};
-    send_command("use", host_uses);
+    send_command("use", temp_sprintf("%s\n%s", hj_library, host_uses)); // hj.h's functions first: a library may display
     Answer a = host_answer(true, &payload);
     if (a != HOST_OK) {
         sb_appendf(error, "the host could not load the libraries of //%%use: lines: %s", a == HOST_ERROR ? payload.items : "it ended");
