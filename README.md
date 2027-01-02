@@ -239,15 +239,29 @@ links it, and the host loads it when it starts, so cells compile only notebook c
 | --- | --- |
 | `//%use: gmp` | a library of the system, `libgmp.so`, with the compiler flags pkg-config gives for it |
 | `//%use: build/libfoo.so` | a library built elsewhere |
-| `//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION` | a single-header library: its implementation, built once with `cc -O2` into `~/.cache/hjkernel/` (`$XDG_CACHE_HOME/hjkernel/`) and found there again by a hash of the header, the macro and the libraries listed before it |
+| `//%use: cymcalc.h impl=CYMCALC_IMPLEMENTATION` | a single-header library: its implementation, built once with `cc -O2` into `~/.cache/hjkernel/` (`$XDG_CACHE_HOME/hjkernel/`) and found there again by a hash of the header, the files it includes, the macro and the libraries listed before it |
 
 Paths are relative to the notebook's folder; a header is also looked for in the `-I` folders of
 `//%cflags:` lines. Cells include the header without the macro. A library comes after the libraries it
 needs, e.g. `//%use: gmp` before `//%use: cymcalc.h ...`. When the list changes, a new host process starts
 with the new libraries, so globals start again from their initializers, and the cell says so. Building
 and finding libraries prints nothing, so stored outputs do not depend on the cache; `//%time` shows the
-time and whether a library was built or taken from the cache. A changed header is built again; a file that
-the header includes is not watched.
+time and whether a library was built or taken from the cache.
+
+**Editing a header while the notebook runs.** Save `cymcalc.h` in your editor and run any cell: when the header of an `impl=`
+line changed, or a file it includes, the kernel builds the library again, says so, and runs the cell with it. The host process
+stays, and with it the notebook's globals and everything they point to.
+
+- The library's own globals, those in functions too, keep their values, unless their type or initializer changed in
+  the header: those start again, and the message names them. A global that nothing had changed takes the new header's
+  initializer. A pointer to one of the library's globals still points to the old one.
+- If the header does not build, the cell shows the compiler's message and does not run. The next cell tries again.
+- `//%undo` takes back what cells did, not the edit: the state of before runs on with the library of now.
+- States kept for `//%from:` cells go, as they are processes with the old library: run the named cell again.
+
+Headers without a `//%use:` line need none of this, as every cell compiles the definitions. A library built elsewhere
+(`//%use: build/libfoo.so`) stays as it was loaded: the kernel tells you when its file changed, and a restart loads the new one.
+Each build stays in `~/.cache/hjkernel/`, a folder you may delete while no kernel runs.
 
 Cells are recognised by the cell id JupyterLab sends; without one (classic Notebook, nbconvert) the cell's
 code is its id, so after editing a definition there, restart the kernel.
@@ -685,6 +699,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_display.py](tests/test_display.py) | `hj.h` and `display` frames: each MIME type, PNG pixels decoded again, order with stdout and stderr, many and large items, escaping and bytes that are not UTF-8, malformed items, areas redrawn in place (also from a later cell), crashes and undo, silent cells, program cells and applications writing `hj_out/`, `hj.c` under the sanitizers |
 | [test_plot.py](tests/test_plot.py) | `hj_plot.h`: figures compared with stored SVG (and Vega-Lite) files, ticks, factors, log axes, scripts, grids that line up, poles and adaptive sampling, gaps, the legend's corner; heat maps' orientation and missing values, the colour bar, contours on circles and their labels, arrows of the rotation field, equal aspect; Vega-Lite layers and rendering (with vl-convert-python); `//%plot: interactive`; the figures under the sanitizers, cells drawing the same SVG and redrawing an area |
 | [test_use.py](tests/test_use.py) | `//%use:` lines: system libraries, single headers built once and cached, libraries built elsewhere, a changed list |
+| [test_reload.py](tests/test_reload.py) | headers of `//%use:` lines edited while the notebook runs: new code with the values of before, included files, changed types and initializers, libraries on top of others, going back, `//%undo`, crashes, headers that do not build |
 | [test_checks.py](tests/test_checks.py) | `HJ_CHECK`, `HJ_CHECK_EQ` and `HJ_CHECK_NEAR` and the table under the cell; test cells: passed and failed (the cell goes on), tests of a statement cell (`//%run`, its locals, its lines in messages), the definitions' state and nothing kept (returns, `exit()`, crashes, no checkpoints), runs again when the named cell runs (tables redrawn by display id), `//%name:`, interrupts; how values compare and show, NaN, checks in other statement cells, HTML escaping, 20000 checks, an application's checks |
 | [test_from.py](tests/test_from.py) | `//%from:` (a named statement cell's kept state, a definition's fresh one, kept again when the cell runs again), `//%repeat:` (one state, first run's output, items and checks only, the times line), nothing kept, a crash in a copy, mistakes |
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
