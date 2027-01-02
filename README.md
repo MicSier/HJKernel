@@ -438,6 +438,11 @@ stay, and writes the program anew. Reload the notebook in JupyterLab afterwards 
   side, `--take rsrg_ising.ipynb` the notebook's. Running and saving a notebook is no change, only editing its cells is.
 - Without the notebook, `hj sync rsrg_ising.c` makes one, without outputs.
 
+**From JupyterLab's menu.** After `pip install ./tools/nbconvert` in Jupyter's Python environment, and a restart of JupyterLab,
+File > Save and Export Notebook As > Executable Script downloads the same file, and `jupyter nbconvert --to script` writes
+it. A notebook that `hj` refuses shows the reason instead. The package asks the `hj` next to the notebook's kernel, so it
+need not be installed again after `./nob`. `build/hj print` writes the program to the terminal.
+
 `hj` writes nothing, and names the cell, where the program would differ: a `return` before the last cell, `//%undo`, a
 macro that a later definition cell defines under a name already used, or a name that two cells use differently and a scope
 cannot separate. Rename it. It also leaves a `.c` file alone that it did not write.
@@ -620,6 +625,7 @@ are not read, as their debug information needs relocating.
 
 ```bash
 pip install jupyter_client nbclient pytest vl-convert-python   # the last only to check Vega-Lite
+pip install ./tools/nbconvert   # the export from JupyterLab's menu
 ./nob test                 # builds, then runs every test
 ./nob test -k undo         # arguments after "test" go to pytest: here only the tests named *undo*
 ./nob test --sanitize      # the same tests against a build with AddressSanitizer and UBSan
@@ -654,6 +660,7 @@ does, one kernel per test unless noted. They are grouped by subject, with shared
 | [test_contracts.py](tests/test_contracts.py) | `HJ_REQUIRES` and `HJ_ENSURES`: kept ones show nothing, a failed precondition ends the cell (SIGABRT, state back), a failed postcondition fails it and it goes on; sweeps: skipped and failed inputs, counts, the first 20 failures in text and HTML; an application with and without `HJ_CONTRACTS` |
 | [test_hj_test.py](tests/test_hj_test.py) | `tools/hj_test.py`: a notebook that passes, a failed test and a changed output (with its diff), times and execution counts ignored, a test judged by its redrawn table, no stored outputs |
 | [test_sync.py](tests/test_sync.py) | `hj sync`: programs print what the notebook's clean run prints, for small notebooks made to differ, the examples and RG's; what it refuses; the file's layout; edits in the program back into the notebook, new, removed and moved cells, both sides changed, slips that change nothing; round trips of the examples and RG's notebook byte for byte; damaged notebooks |
+| [test_nbconvert.py](tests/test_nbconvert.py) | `tools/nbconvert`: the export is the file of `hj sync`, for the examples and RG's notebook; the reason when there is none; other C kernels keep Jupyter's own export; `hj print` |
 | [test_dwarf.py](tests/test_dwarf.py) | `dwarf.c` via `build/hj_dwarf`: [a fixture](tests/dwarf/fixture.c) of every kind of global and type reads the same from gcc and clang in DWARF 4 and 5 (and TinyCC, when it writes DWARF); files it cannot read |
 | [test_tables.py](tests/test_tables.py) | `hj_table_*`: text and HTML, numbers aligned right, escaping and UTF-8 widths, no rows, short and long rows, 5000 rows, an application |
 | [test_notebooks.py](tests/test_notebooks.py) | `tests/bench.py`; `examples/display.ipynb`, `animation.ipynb`, `plots.ipynb`, `testing.ipynb`, `state.ipynb` and `watch.ipynb` reproduce their outputs; RG's notebook as committed and with `//%use:` lines |

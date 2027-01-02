@@ -1,0 +1,21 @@
+[build-system]
+requires = ["flit_core >=3.9"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "hj-nbconvert"
+description = "Exports HJKernel's C notebooks as C programs from JupyterLab's menu and jupyter nbconvert"
+version = "1.0"
+requires-python = ">=3.9"
+dependencies = ["nbconvert >=7", "jupyter_client"]
+
+[project.urls]
+Source = "https://github.com/MicSier/HJKernel"
+
+[tool.flit.module]
+name = "hj_nbconvert"
+
+# nbconvert asks here for the script exporter of a notebook's language. A notebook does not name this package, so
+# it opens and exports as before where the package is not installed.
+[project.entry-points."nbconvert.exporters.script"]
+c = "hj_nbconvert:CProgramExporter"

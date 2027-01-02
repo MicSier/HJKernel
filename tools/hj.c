@@ -9,6 +9,10 @@
 //
 //     hj sync --take notebook.c     (or notebook.ipynb)
 //
+//     hj print notebook.ipynb       (--stdin: the notebook itself comes on stdin, the name says what and where it is)
+//
+// prints the program and writes no file, for JupyterLab's export (tools/nbconvert).
+//
 // Without the notebook, hj sync notebook.c makes one. In the program, a cell starts at its marker,
 // "//%% <place in the notebook> id=<id>"; a line "//%%" or "//%% [markdown]" starts a new one, a marker taken away with what
 // is under it takes the cell away, and cells that swap places do so in the notebook too.
@@ -213,9 +217,12 @@ static bool parse_notebook(Notebook *nb)
     return j.ok && found;
 }
 
-static bool read_notebook(const char *path, Notebook *nb)
+// from_stdin: the notebook comes on stdin, which may be a pipe; path is then only its name.
+static bool read_notebook(const char *path, bool from_stdin, Notebook *nb)
 {
-    if (!read_entire_file(path, &nb->file)) {
+    char part[4096];
+    for (size_t n; from_stdin && (n = fread(part, 1, sizeof part, stdin)) > 0;) sb_append_buf(&nb->file, part, n);
+    if (from_stdin ? ferror(stdin) != 0 : !read_entire_file(path, &nb->file)) {
         fprintf(stderr, "hj: cannot read %s\n", path);
         return false;
     }
@@ -522,7 +529,8 @@ static const char *shell_word(const char *word)
 }
 
 // What to compile the program with, after "cc", from the text in source: hj is where hj.h and hj.c are.
-static void append_command(String_Builder *sb, const char *name, const char *hj, const char *program)
+// program: where to put the program, NULL for its name; piped: its text comes on stdin, not from the file.
+static void append_command(String_Builder *sb, const char *name, const char *hj, const char *program, bool piped)
 {
     bool interactive, rich = false, contracts = false;
     Cmd cmd = {0};
@@ -549,7 +557,7 @@ static void append_command(String_Builder *sb, const char *name, const char *hj,
     Uses uses = {0};
     active_uses(NULL, &uses);
     for (size_t i = 0; i < uses.count; i++) if (*uses.items[i].cflags) sb_appendf(sb, " %s", uses.items[i].cflags);
-    sb_appendf(sb, " %s", shell_word(temp_sprintf("%s.c", plain)));
+    sb_appendf(sb, " %s", piped ? "-x c - -x none" : shell_word(temp_sprintf("%s.c", plain)));
     if (rich) sb_appendf(sb, " %s/hj.c", hj);
     for (size_t i = 0; i < uses.count; i++) {
         const Use *u = &uses.items[i];
@@ -590,7 +598,7 @@ static void write_program(Cells *cells, const char *name, String_Builder *out)
     sb_append_buf(&source, body.items, body.count);
     sb_appendf(out, "// %s.ipynb as a program, written by hj sync: the definition cells, then the statement cells in main().\n"
                     "// Build it (HJ is the folder of HJKernel, if it needs that):\n//     ", name);
-    append_command(out, name, "$HJ/include", NULL);
+    append_command(out, name, "$HJ/include", NULL, false);
     sb_append_cstr(out, "\n\n");
     sb_append_buf(out, body.items, body.count);
     sb_free(body);
@@ -868,27 +876,75 @@ static bool replace_file(const char *path, const String_Builder *text)
 static const char empty_notebook[] = "{\n \"cells\": [],\n \"metadata\": {\n  \"kernelspec\": {\n   \"display_name\": \"C\",\n   \"language\": \"c\",\n   \"name\": \"c\"\n  },\n"
     "  \"language_info\": {\n   \"file_extension\": \".c\",\n   \"mimetype\": \"text/x-csrc\",\n   \"name\": \"c\"\n  }\n },\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
 
-// take: whose changes count when both files have some: 'c', 'n', or 0 for neither.
-static bool sync_pair(const char *path, char take)
+// Goes to the folder of a notebook or program, where the kernel runs, and gives its name without the ending; NULL with a message.
+static const char *enter_folder(const char *path)
 {
     size_t n = strlen(path), dot = n > 6 && strcmp(path + n - 6, ".ipynb") == 0 ? n - 6 : n > 2 && strcmp(path + n - 2, ".c") == 0 ? n - 2 : 0;
     if (dot == 0) {
         fprintf(stderr, "hj: %s: a notebook's name ends in .ipynb, its program's in .c\n", path);
-        return false;
+        return NULL;
     }
     const char *slash = strrchr(path, '/'), *file = slash ? slash + 1 : path;
     if (slash && chdir(temp_sprintf("%.*s", (int)(slash - path + 1), path)) != 0) { // where the kernel runs
         fprintf(stderr, "hj: cannot go to the folder of %s\n", path);
+        return NULL;
+    }
+    return copy(temp_sprintf("%.*s", (int)(dot - (size_t)(file - path)), file));
+}
+
+// Whether what is written reads back as the same cells.
+static bool reads_back(const String_Builder *text, const Cells *cells, const char *path)
+{
+    Cells again = {0};
+    if (!read_program(sb_to_sv(*text), path, &again)) return false;
+    order_cells(&again);
+    if (same_cells(cells, &again)) return true;
+    fprintf(stderr, "hj: %s: its cells would not come back out of the program as they are. Nothing was changed; please report this\n", path);
+    return false;
+}
+
+static void finish_program(const String_Builder *text, String_Builder *program)
+{
+    sb_appendf(program, "//%%hj: 1 %016llx\n", (unsigned long long)fnv1a(SEED, text->items, text->count));
+    sb_append_buf(program, text->items, text->count);
+}
+
+static bool print_program(const char *path, bool from_stdin)
+{
+    const char *name = enter_folder(path);
+    if (!name) return false;
+    const char *nb_path = copy(temp_sprintf("%s.ipynb", name));
+    Notebook nb = {0};
+    String_Builder text = {0}, program = {0}, command = {0}, log = {0};
+    if (!read_notebook(nb_path, from_stdin, &nb)) return false;
+    if (!make_program(&nb.cells, nb_path, name, &text) || !reads_back(&text, &nb.cells, nb_path)) return false;
+    finish_program(&text, &program);
+    const char *c = temp_sprintf("%s/program.c", dir), *scratch = temp_sprintf("%s/program", dir), *err = temp_sprintf("%s/cc.err", dir);
+    append_command(&command, name, include_dir, scratch, true);
+    sb_append_null(&command);
+    Cmd cmd = {0};
+    cmd_append(&cmd, "sh", "-c", command.items);
+    if (!write_entire_file(c, program.items, program.count)) return false;
+    if (!cmd_run(&cmd, .stdin_path = c, .stderr_path = err)) {
+        if (!read_entire_file(err, &log)) return false;
+        fprintf(stderr, "hj: the program of %s does not compile, though its cells do one by one:\n%.*s", nb_path, (int)log.count, log.items);
         return false;
     }
-    const char *name = copy(temp_sprintf("%.*s", (int)(dot - (size_t)(file - path)), file));
+    return fwrite(program.items, 1, program.count, say) == program.count && fflush(say) == 0;
+}
+
+// take: whose changes count when both files have some: 'c', 'n', or 0 for neither.
+static bool sync_pair(const char *path, char take)
+{
+    const char *name = enter_folder(path);
+    if (!name) return false;
     const char *c_path = copy(temp_sprintf("%s.c", name)), *nb_path = copy(temp_sprintf("%s.ipynb", name));
     bool have_c = file_exists(c_path) == 1, have_nb = file_exists(nb_path) == 1;
 
     Notebook nb = {0};
     String_Builder old = {0}, text = {0}, notebook = {0}, program = {0}, command = {0}, log = {0};
     if (have_nb || !have_c) {
-        if (!read_notebook(nb_path, &nb)) return false;
+        if (!read_notebook(nb_path, false, &nb)) return false;
     } else {
         sb_append_cstr(&nb.file, empty_notebook);
         if (!parse_notebook(&nb)) return false;
@@ -949,19 +1005,12 @@ static bool sync_pair(const char *path, char take)
         fprintf(stderr, "hj: %s: %s does not build: %s\nhj: nothing was changed\n", c_path, which(cells, i), c->error);
         return false;
     }
-    Cells again = {0}; // what is written must read back as the same cells
-    if (!read_program(sb_to_sv(text), c_path, &again)) return false;
-    order_cells(&again);
-    if (!same_cells(cells, &again)) {
-        fprintf(stderr, "hj: %s: its cells would not come back out of the program as they are. Nothing was changed; please report this\n", nb_path);
-        return false;
-    }
+    if (!reads_back(&text, cells, nb_path)) return false;
 
     // The cells build one by one; do they together?
-    sb_appendf(&program, "//%%hj: 1 %016llx\n", (unsigned long long)fnv1a(SEED, text.items, text.count));
-    sb_append_buf(&program, text.items, text.count);
+    finish_program(&text, &program);
     const char *scratch = temp_sprintf("%s/program", dir), *err = temp_sprintf("%s/cc.err", dir);
-    append_command(&command, name, include_dir, scratch);
+    append_command(&command, name, include_dir, scratch, false);
     sb_append_null(&command);
     bool same = have_c && old.count == program.count && memcmp(old.items, program.items, old.count) == 0;
     if (!same && !replace_file(c_path, &program)) return false;
@@ -989,18 +1038,20 @@ static bool sync_pair(const char *path, char take)
     for (size_t i = 0; i < cells->count; i++)
         if (cells->items[i].error) fprintf(say, "\n  %s does not build: %s", which(cells, i), cells->items[i].error);
     command.count = 0;
-    append_command(&command, name, include_dir, NULL);
+    append_command(&command, name, include_dir, NULL, false);
     fprintf(say, "\n%.*s\n", (int)command.count, command.items);
     return ok;
 }
 
 int main(int argc, char **argv)
 {
-    bool take = argc == 4 && strcmp(argv[2], "--take") == 0;
-    if ((argc != 3 && !take) || strcmp(argv[1], "sync") != 0 || (!take && argv[2][0] == '-')) {
-        fprintf(stderr, "usage: hj sync [--take] <notebook>.ipynb | <notebook>.c\n\n"
+    bool print = argc > 1 && strcmp(argv[1], "print") == 0, sync = argc > 1 && strcmp(argv[1], "sync") == 0;
+    bool option = argc == 4 && ((sync && strcmp(argv[2], "--take") == 0) || (print && strcmp(argv[2], "--stdin") == 0));
+    if ((!print && !sync) || (argc != 3 && !option) || (!option && argv[2][0] == '-')) {
+        fprintf(stderr, "usage: hj sync [--take] <notebook>.ipynb | <notebook>.c\n       hj print [--stdin] <notebook>.ipynb\n\n"
                         "Keeps a notebook and its program together: writes <notebook>.c, which does what the notebook does when all its\n"
-                        "cells run, or puts the edits made there into the notebook. --take: this file's changes, when both have some.\n");
+                        "cells run, or puts the edits made there into the notebook. --take: this file's changes, when both have some.\n"
+                        "print: prints the program and writes no file. --stdin: the notebook comes on stdin, and is not read from its file.\n");
         return 2;
     }
     char self[sizeof include_dir - 16];
@@ -1018,7 +1069,7 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof dir, "%s/hj-%d", tmp ? tmp : "/tmp", (int)getpid());
     if (!mkdir_if_not_exists(dir)) return 1;
     const char *path = argv[argc - 1];
-    bool ok = sync_pair(path, !take ? 0 : strlen(path) > 2 && strcmp(path + strlen(path) - 2, ".c") == 0 ? 'c' : 'n');
+    bool ok = print ? print_program(path, option) : sync_pair(path, !option ? 0 : strlen(path) > 2 && strcmp(path + strlen(path) - 2, ".c") == 0 ? 'c' : 'n');
     clean_scratch(true);
     fclose(say);
     fflush(stderr);

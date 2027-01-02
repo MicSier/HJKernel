@@ -262,7 +262,12 @@ int main(int argc, char **argv)
     Cmd cmd = {0};
     if (!build(&cmd, BUILD_DIR, false)) return 1;
     if (sanitize && (!mkdir_if_not_exists(SANITIZE_DIR) || !build(&cmd, SANITIZE_DIR, true))) return 1;
-    if (argc > 1 && strcmp(argv[1], "install") == 0 && !install_kernelspec(&cmd)) return 1;
+    if (argc > 1 && strcmp(argv[1], "install") == 0) {
+        if (!install_kernelspec(&cmd)) return 1;
+#ifdef __linux__
+        nob_log(INFO, "JupyterLab's File > Save and Export Notebook As > Executable Script gives the program of hj sync after: pip install ./tools/nbconvert");
+#endif
+    }
     if (test && !run_tests(&cmd, argc, argv, sanitize)) return 1;
     return 0;
 }
